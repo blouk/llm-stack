@@ -562,9 +562,12 @@ def cmd_role_remove(args):
 
 # --- BENCHMARK / CHAT / DELEGATE ---
 
-def stream_chat(cfg, role, messages):
+def stream_chat(cfg, role, messages, think=None):
     rurl = router_url(cfg)
-    data = json.dumps({"model": role, "messages": messages, "stream": True}).encode("utf-8")
+    payload = {"model": role, "messages": messages, "stream": True}
+    if think is not None:
+        payload["think"] = think
+    data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{rurl}/api/chat",
         data=data,
@@ -1065,11 +1068,11 @@ def cmd_review(args):
             "You are a disciplined senior code reviewer. "
             f"Primary focus: {lens_title} ({lens_desc}).{extra}\n"
             "Rules:\n"
-            "- Report ONLY real, concrete, verifiable bugs, crashes, security issues, or logic errors.\n"
+            "- List up to 5 real, concrete, verifiable bugs, crashes, security issues, or logic errors.\n"
             "- Do NOT invent nitpicks, comment/docstring requests, or invalid syntax suggestions "
             "(for example, NEVER suggest adding comments to .json files).\n"
             "- Format every finding strictly as: `- **<exact_filename>** (Line N): [CRITICAL|IMPORTANT|SUGGESTION] <issue> — <fix>`.\n"
-            "- If a file has no real issues, omit it or write `NO_ISSUES_FOUND` rather than inventing problems."
+            "- If no real issues exist, write one short sentence confirming the code looks solid."
         )
         tasks.append((rev, lens_title, sys_prompt))
         print(f"  - {rev['node']:10s} | {rev['target']:16s} ({rev['model']}) -> {lens_title}")
@@ -1077,24 +1080,35 @@ def cmd_review(args):
 
     def _run_one(rev, lens_title, sys_prompt):
         t0 = time.time()
+        payload = {
+            "model": rev["target"],
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": f"Review the following code:\n\n{code_text}"},
+            ],
+            "options": {"num_predict": args.max_tokens, "temperature": 0.1},
+            "stream": False,
+        }
+        if not args.think:
+            payload["think"] = False
         body, backend, model = http_post_json(
             f"{rurl}/api/chat",
-            {
-                "model": rev["target"],
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": f"Review the following code:\n\n{code_text}"},
-                ],
-                "options": {"num_predict": args.max_tokens, "temperature": 0.1},
-                "stream": False,
-            },
+            payload,
             timeout=600.0 if args.deep else 240.0,
         )
         wall = time.time() - t0
         eval_c = body.get("eval_count", 0)
         eval_ns = body.get("eval_duration", 0)
         tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
-        content = body.get("message", {}).get("content", "").strip()
+        msg = body.get("message", {})
+        content = (msg.get("content") or "").strip()
+        if not content:
+            thinking = (msg.get("thinking") or "").strip()
+            if thinking:
+                raise RuntimeError(
+                    "model spent all tokens in thinking mode with empty final content (increase --max-tokens or omit --think)"
+                )
+            raise RuntimeError("empty response from backend (possible GPU/OOM crash; check Ollama logs)")
         return {
             "node": rev["node"],
             "target": rev["target"],
@@ -1163,11 +1177,12 @@ def cmd_review(args):
                         "Rules:\n"
                         "- Discard false positives, style/comment nitpicks, and invalid suggestions (such as comments in JSON).\n"
                         "- Prefix every bullet with the exact filename and line number: `- **<filename>** (Line N): ...`.\n"
-                        "- If no real issues remain after filtering, output `NO_ISSUES_FOUND`."
+                        "- If no real issues remain after filtering, state briefly that no concrete bugs were found."
                     ),
                 },
                 {"role": "user", "content": merged_inputs},
             ],
+            think=False,
         )
 
     if final_report:
@@ -1596,6 +1611,7 @@ def cmd_fix(args):
                         {"role": "user", "content": user_prompt},
                     ],
                     "options": {"num_predict": args.max_tokens, "temperature": 0.1},
+                    "think": False,
                     "stream": False,
                 },
                 timeout=420.0,
@@ -1736,6 +1752,7 @@ def build_parser():
     p_rev.add_argument("--focus", default="", help="Extra review instructions or focus area")
     p_rev.add_argument("--raw", action="store_true", help="Also print each node's raw review")
     p_rev.add_argument("--no-synth", action="store_true", help="Skip merged synthesis")
+    p_rev.add_argument("--think", action="store_true", help="Enable extended thinking on reasoning models (needs larger --max-tokens)")
     p_rev.add_argument("--save", help="Save the review report to a Markdown file")
 
     p_fix = sub.add_parser(
