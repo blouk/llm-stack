@@ -8,7 +8,9 @@ Unified CLI for llm-stack:
 """
 
 import argparse
+import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import difflib
 import glob
 import json
 import os
@@ -1124,10 +1126,15 @@ def cmd_review(args):
         print("No review completed successfully.")
         sys.exit(1)
 
+    final_report = ""
     if len(results) == 1 or args.no_synth or args.raw:
+        parts = []
         for res in results:
-            print(f"\n================ {res['node'].upper()} : {res['lens']} ({res['model']}) ================")
+            header = f"\n================ {res['node'].upper()} : {res['lens']} ({res['model']}) ================"
+            print(header)
             print(res["content"])
+            parts.append(f"## {res['node']} ({res['model']}) — {res['lens']}\n\n{res['content']}")
+        final_report = "\n\n".join(parts)
 
     if len(results) >= 2 and not args.no_synth:
         fastest = max(results, key=lambda r: r["tps"])
@@ -1140,7 +1147,7 @@ def cmd_review(args):
             f"\n================ MULTI-NODE SYNTHESIS (via {fastest['node']} / {synth_target}) ================",
             flush=True,
         )
-        stream_chat(
+        final_report = stream_chat(
             cfg,
             synth_target,
             [
@@ -1156,6 +1163,351 @@ def cmd_review(args):
                 {"role": "user", "content": merged_inputs},
             ],
         )
+
+    if final_report:
+        ensure_dirs()
+        last_review_path = os.path.join(RUN_DIR, "last-review.md")
+        with open(last_review_path, "w", encoding="utf-8") as f:
+            f.write(f"# Review targets: {', '.join(labels)}\n\n{final_report.strip()}\n")
+        if args.save:
+            with open(args.save, "w", encoding="utf-8") as f:
+                f.write(f"# Review targets: {', '.join(labels)}\n\n{final_report.strip()}\n")
+            print(f"\n[saved] Review written to {args.save}")
+        else:
+            print(f"\n[saved] Last review cached at {last_review_path} (run 'llm-stack fix <file>' to apply fixes)")
+
+
+# --- SAFE SEARCH/REPLACE FIX WORKFLOW ---
+
+SEARCH_REPLACE_RE = re.compile(
+    r"<<<<<<<[ \t]*SEARCH[ \t]*\r?\n(.*?)\r?\n=======[ \t]*\r?\n(.*?)\r?\n>>>>>>>[ \t]*REPLACE",
+    re.DOTALL,
+)
+
+
+def _parse_search_replace_blocks(text):
+    return [(m.group(1), m.group(2)) for m in SEARCH_REPLACE_RE.finditer(text)]
+
+
+def _match_and_replace_lines(original, search, replace):
+    # Tier 1: exact substring match
+    count = original.count(search)
+    if count >= 1:
+        return original.replace(search, replace, 1), count
+
+    orig_lines = original.splitlines(keepends=True)
+    search_lines = search.splitlines()
+    if not search_lines:
+        return None, 0
+
+    # Tier 2: line-by-line rstrip match
+    target_r = [l.rstrip() for l in search_lines]
+    n = len(target_r)
+    r_matches = []
+    for i in range(len(orig_lines) - n + 1):
+        if [orig_lines[i + j].rstrip() for j in range(n)] == target_r:
+            r_matches.append(i)
+    if len(r_matches) == 1:
+        i = r_matches[0]
+        nl = "\r\n" if orig_lines[i].endswith("\r\n") else "\n"
+        rep_lines = [l + nl for l in replace.splitlines()]
+        if replace == "":
+            rep_lines = []
+        return "".join(orig_lines[:i] + rep_lines + orig_lines[i + n :]), 1
+
+    # Tier 3: unique stripped-line window match (auto-adjusts uniform indentation shift)
+    target_s = [l.strip() for l in search_lines]
+    s_matches = []
+    for i in range(len(orig_lines) - n + 1):
+        if [orig_lines[i + j].strip() for j in range(n)] == target_s:
+            s_matches.append(i)
+    if len(s_matches) == 1:
+        i = s_matches[0]
+        nl = "\r\n" if orig_lines[i].endswith("\r\n") else "\n"
+        # Compute indentation delta between first non-empty matched original line and search line
+        orig_indent = ""
+        search_indent = ""
+        for j in range(n):
+            if orig_lines[i + j].strip():
+                orig_indent = orig_lines[i + j][: len(orig_lines[i + j]) - len(orig_lines[i + j].lstrip(" \t"))]
+                search_indent = search_lines[j][: len(search_lines[j]) - len(search_lines[j].lstrip(" \t"))]
+                break
+
+        rep_lines = []
+        if replace != "":
+            for line in replace.splitlines():
+                if not line.strip():
+                    rep_lines.append(nl)
+                    continue
+                if search_indent and line.startswith(search_indent):
+                    adjusted = orig_indent + line[len(search_indent) :]
+                else:
+                    adjusted = orig_indent + line if not search_indent else line
+                rep_lines.append(adjusted + nl)
+        return "".join(orig_lines[:i] + rep_lines + orig_lines[i + n :]), 1
+
+    return None, 0
+
+
+def _apply_search_replace_blocks(original, blocks):
+    updated = original
+    applied = 0
+    skipped = 0
+    for idx, (search, replace) in enumerate(blocks, 1):
+        if not search.strip():
+            skipped += 1
+            print(f"  [warn] Edit #{idx} has empty SEARCH block (skipped)")
+            continue
+        new_text, count = _match_and_replace_lines(updated, search, replace)
+        if new_text is not None:
+            if count > 1:
+                print(f"  [warn] Edit #{idx} matched {count} times; applying to first occurrence only")
+            updated = new_text
+            applied += 1
+        else:
+            skipped += 1
+            first_line = search.splitlines()[0].strip() if search.splitlines() else ""
+            print(f"  [warn] Edit #{idx} did not match (starts with: {first_line[:70]!r}) — skipped")
+    return updated, applied, skipped
+
+
+def _check_syntax(filepath, content):
+    _, ext = os.path.splitext(filepath.lower())
+    if ext == ".py":
+        try:
+            ast.parse(content, filename=filepath)
+            return True, "Python AST syntax OK"
+        except SyntaxError as exc:
+            return False, f"Python SyntaxError at line {exc.lineno}: {exc.msg}"
+    if ext == ".json":
+        try:
+            json.loads(content)
+            return True, "JSON syntax OK"
+        except Exception as exc:
+            return False, f"JSON syntax error: {exc}"
+    return True, None
+
+
+def _print_colored_diff(diff_lines):
+    for line in diff_lines:
+        if line.startswith("+++") or line.startswith("---"):
+            print(f"\033[1m{line}\033[0m", end="")
+        elif line.startswith("@@"):
+            print(f"\033[36m{line}\033[0m", end="")
+        elif line.startswith("+"):
+            print(f"\033[32m{line}\033[0m", end="")
+        elif line.startswith("-"):
+            print(f"\033[31m{line}\033[0m", end="")
+        else:
+            print(line, end="")
+
+
+def _resolve_fix_files(targets, exts=None):
+    resolved = []
+    seen = set()
+    for target in targets:
+        if os.path.isdir(target):
+            for _, full in _iter_directory_files(target, exts=exts):
+                if full not in seen:
+                    seen.add(full)
+                    resolved.append(full)
+        elif os.path.isfile(target):
+            full = os.path.abspath(target)
+            if full not in seen:
+                seen.add(full)
+                resolved.append(full)
+        else:
+            print(f"Error: path not found '{target}'.")
+            sys.exit(1)
+    return resolved
+
+
+def cmd_fix(args):
+    cfg = load_config()
+    rurl = router_url(cfg)
+    if not http_is_up(f"{rurl}/health"):
+        print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
+        sys.exit(1)
+
+    target_files = _resolve_fix_files(args.files, exts=args.ext)
+    if not target_files:
+        print("Usage: llm-stack fix <file_or_dir...> [--from review.md] [--instruction '...']")
+        sys.exit(1)
+
+    # Gather review / fix instructions
+    guidance_parts = []
+    if args.from_file:
+        if args.from_file == "-":
+            guidance_parts.append(sys.stdin.read())
+        else:
+            if not os.path.isfile(args.from_file):
+                print(f"Error: review file not found '{args.from_file}'.")
+                sys.exit(1)
+            with open(args.from_file, "r", encoding="utf-8", errors="replace") as f:
+                guidance_parts.append(f.read())
+    elif not args.instruction:
+        last_review = os.path.join(RUN_DIR, "last-review.md")
+        if os.path.isfile(last_review):
+            print(f"[info] Using cached last review: {last_review}")
+            with open(last_review, "r", encoding="utf-8", errors="replace") as f:
+                guidance_parts.append(f.read())
+        else:
+            print("Error: no review found. Run 'llm-stack review <file>' first, or pass --from <file> or --instruction '...'.")
+            sys.exit(1)
+
+    if args.instruction:
+        guidance_parts.append(f"Additional user instruction:\n{args.instruction}")
+
+    guidance = "\n\n".join(p.strip() for p in guidance_parts if p.strip())
+
+    # Pick fixer model (explicit --role, or fastest/best online coding role)
+    if args.role:
+        fixer_target = args.role
+    else:
+        reviewers = _discover_reviewers(cfg, deep=args.deep)
+        if not reviewers:
+            print("Error: no reachable machine available.")
+            sys.exit(1)
+        # Prefer local coder if online, otherwise first discovered reviewer
+        preferred = next((r for r in reviewers if r["node"] == cfg.get("default_backend", "local")), reviewers[0])
+        fixer_target = preferred["target"]
+
+    print(f"=== SAFE FIX MODE (model: {fixer_target}) ===")
+    if args.dry_run:
+        print("[mode] Dry-run enabled (no files will be modified)")
+    if args.patch:
+        print(f"[mode] Unified diff patch will be saved to {args.patch}")
+
+    all_patches = []
+    no_change_rule = (
+        "- Output NO_CHANGES_NEEDED ONLY if none of the review items apply to this specific file."
+        if not args.instruction
+        else "- Always implement the user's explicit instruction using SEARCH/REPLACE blocks."
+    )
+    sys_prompt = (
+        "You are a senior software engineer applying requested fixes to a source file.\n"
+        "Implement the valid fixes requested in the review or user instruction. Skip only items that "
+        "clearly contradict the actual code or are already implemented.\n"
+        "Output edits using one or more exact SEARCH/REPLACE blocks in this exact format:\n"
+        "<<<<<<< SEARCH\n"
+        "exact verbatim lines from the file\n"
+        "=======\n"
+        "replacement lines\n"
+        ">>>>>>> REPLACE\n\n"
+        "Rules:\n"
+        "- Every SEARCH block MUST copy existing lines from the target file verbatim (exact indentation, no line numbers).\n"
+        "- Include 2-3 surrounding lines so each SEARCH block matches uniquely.\n"
+        "- Keep changes minimal and preserve existing style.\n"
+        f"{no_change_rule}"
+    )
+
+    for fpath in target_files:
+        rel_display = os.path.relpath(fpath, os.getcwd())
+        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+            original = f.read()
+
+        if len(original) > args.max_chars:
+            print(f"\n[skip] {rel_display} is too large ({len(original)} chars > --max-chars {args.max_chars}).")
+            continue
+
+        print(f"\n--- Generating fixes for {rel_display} ({len(original.splitlines())} lines) ---", flush=True)
+        user_prompt = (
+            f"Target file: {rel_display}\n\n"
+            f"Review / Fix instructions:\n{guidance}\n\n"
+            f"Current file content:\n```\n{original}\n```"
+        )
+        t0 = time.time()
+        try:
+            body, backend, model = http_post_json(
+                f"{rurl}/api/chat",
+                {
+                    "model": fixer_target,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "options": {"num_predict": args.max_tokens, "temperature": 0.1},
+                    "stream": False,
+                },
+                timeout=420.0,
+            )
+        except Exception as exc:
+            print(f"  [ERR] Model call failed: {exc}")
+            continue
+
+        wall = time.time() - t0
+        eval_c = body.get("eval_count", 0)
+        eval_ns = body.get("eval_duration", 0)
+        tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
+        raw_reply = body.get("message", {}).get("content", "").strip()
+        print(f"  [{backend}:{model}] {eval_c} tok @ {tps:.1f} tok/s ({wall:.1f}s)")
+
+        if "NO_CHANGES_NEEDED" in raw_reply and "<<<<<<< SEARCH" not in raw_reply:
+            print("  No changes needed.")
+            continue
+
+        blocks = _parse_search_replace_blocks(raw_reply)
+        if not blocks:
+            print("  [warn] Model returned no valid SEARCH/REPLACE blocks.")
+            if args.raw:
+                print(raw_reply)
+            continue
+
+        updated, applied, skipped = _apply_search_replace_blocks(original, blocks)
+        if applied == 0 or updated == original:
+            print(f"  No edits could be applied ({skipped} block(s) did not match).")
+            if args.raw:
+                print(raw_reply)
+            continue
+
+        syntax_ok, syntax_msg = _check_syntax(fpath, updated)
+        if syntax_msg:
+            tag = "OK" if syntax_ok else "WARN"
+            print(f"  [check:{tag}] {syntax_msg}")
+
+        diff_lines = list(
+            difflib.unified_diff(
+                original.splitlines(keepends=True),
+                updated.splitlines(keepends=True),
+                fromfile=f"a/{rel_display}",
+                tofile=f"b/{rel_display}",
+            )
+        )
+        if not diff_lines:
+            print("  Diff is empty.")
+            continue
+
+        print()
+        _print_colored_diff(diff_lines)
+        print()
+        all_patches.append("".join(diff_lines))
+
+        if args.dry_run or args.patch:
+            continue
+
+        if not syntax_ok and args.yes and not args.force:
+            print("  [abort] Refusing to auto-apply with --yes due to syntax error (use --force to override).")
+            continue
+
+        should_apply = args.yes
+        if not should_apply:
+            try:
+                ans = input(f"Apply {applied} edit(s) to {rel_display}? [y/N]: ").strip().lower()
+                should_apply = ans in ("y", "yes", "o", "oui")
+            except EOFError:
+                should_apply = False
+
+        if should_apply:
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write(updated)
+            print(f"  [applied] Updated {rel_display}")
+        else:
+            print(f"  [skipped] Left {rel_display} unchanged")
+
+    if args.patch and all_patches:
+        with open(args.patch, "w", encoding="utf-8") as f:
+            f.write("\n".join(all_patches))
+        print(f"\n[patch] Saved unified diff to {args.patch} (apply with: git apply {args.patch})")
 
 
 def cmd_logs():
@@ -1215,6 +1567,25 @@ def build_parser():
     p_rev.add_argument("--focus", default="", help="Extra review instructions or focus area")
     p_rev.add_argument("--raw", action="store_true", help="Also print each node's raw review")
     p_rev.add_argument("--no-synth", action="store_true", help="Skip merged synthesis")
+    p_rev.add_argument("--save", help="Save the review report to a Markdown file")
+
+    p_fix = sub.add_parser(
+        "fix",
+        help="Generate safe SEARCH/REPLACE fixes from the last review (or --from / --instruction) with diff preview",
+    )
+    p_fix.add_argument("files", nargs="+", help="File(s) or directory(ies) to fix")
+    p_fix.add_argument("--from", dest="from_file", help="Path to a saved review file (or '-' for stdin; defaults to last review)")
+    p_fix.add_argument("--instruction", "-i", default="", help="Direct fix instruction (optional if using a review)")
+    p_fix.add_argument("--role", help="Force a specific role or <node>/<model> (default: auto-selected coder)")
+    p_fix.add_argument("--deep", action="store_true", help="Prefer larger models (14B+) when auto-selecting")
+    p_fix.add_argument("--ext", nargs="+", help="Filter directory files by extension (e.g. --ext py)")
+    p_fix.add_argument("--max-chars", type=int, default=40000, help="Max file size in characters (default: 40000)")
+    p_fix.add_argument("--max-tokens", type=int, default=1500, help="Max output tokens per file (default: 1500)")
+    p_fix.add_argument("--dry-run", action="store_true", help="Preview diffs only without modifying files")
+    p_fix.add_argument("--patch", help="Write unified diff to a patch file (compatible with git apply)")
+    p_fix.add_argument("--yes", "-y", action="store_true", help="Apply edits without interactive confirmation")
+    p_fix.add_argument("--force", action="store_true", help="Allow --yes even if syntax validation warns")
+    p_fix.add_argument("--raw", action="store_true", help="Print raw model output if no SEARCH/REPLACE blocks matched")
 
     p_node = sub.add_parser("node", help="Add, remove, enable, or disable machines")
     nsub = p_node.add_subparsers(dest="node_cmd")
@@ -1287,6 +1658,8 @@ def main():
         cmd_delegate(args.task)
     elif args.cmd == "review":
         cmd_review(args)
+    elif args.cmd == "fix":
+        cmd_fix(args)
     elif args.cmd == "node":
         if args.node_cmd == "list":
             cmd_node_list()

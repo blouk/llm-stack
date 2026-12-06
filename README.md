@@ -67,13 +67,21 @@ llm-stack role remove architect-14b
 llm-stack ask code-fast "Write a bash incremental backup script"
 
 # Dynamic parallel review across all currently online machines + merged synthesis
+# (auto-saves the latest report to run/last-review.md; use --save to also export it)
 llm-stack review router.py
+llm-stack review router.py --save review.md
 llm-stack review . --ext py                      # review a whole folder (respects .gitignore)
 llm-stack review ~/git/llm-stack --list-files    # preview files matched in a folder
 llm-stack review router.py --deep                # prefer larger models (14B+)
 llm-stack review --diff --focus "concurrency and error handling"
 llm-stack review router.py --raw                 # also print each machine's raw review
 llm-stack review router.py --roles code-fast lou-7b
+
+# Apply safe SEARCH/REPLACE fixes with syntax checks and colored diff preview
+llm-stack fix router.py                          # uses cached run/last-review.md + asks [y/N]
+llm-stack fix router.py --from review.md --dry-run
+llm-stack fix router.py --patch fix.patch        # export a `git apply`-compatible patch
+llm-stack fix router.py -i "Handle JSONDecodeError cleanly in load_config"
 
 # Two-stage delegation demo (architect-14b plans -> code-fast implements)
 llm-stack delegate "Create a FastAPI todo list API backed by SQLite"
