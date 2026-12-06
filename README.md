@@ -78,7 +78,9 @@ llm-stack review router.py --raw                 # also print each machine's raw
 llm-stack review router.py --roles code-fast lou-7b
 
 # Apply safe SEARCH/REPLACE fixes with syntax checks and colored diff preview
-llm-stack fix router.py                          # uses cached run/last-review.md + asks [y/N]
+llm-stack fix                                    # auto-uses run/last-review.md and its targets
+llm-stack fix run/last-review.md                 # same: detects saved review report automatically
+llm-stack fix router.py                          # fix a specific file using run/last-review.md
 llm-stack fix router.py --from review.md --dry-run
 llm-stack fix router.py --patch fix.patch        # export a `git apply`-compatible patch
 llm-stack fix router.py -i "Handle JSONDecodeError cleanly in load_config"

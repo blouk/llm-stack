@@ -1166,15 +1166,16 @@ def cmd_review(args):
 
     if final_report:
         ensure_dirs()
+        header_meta = f"# Review base: {os.getcwd()}\n# Review targets: {', '.join(labels)}\n\n"
         last_review_path = os.path.join(RUN_DIR, "last-review.md")
         with open(last_review_path, "w", encoding="utf-8") as f:
-            f.write(f"# Review targets: {', '.join(labels)}\n\n{final_report.strip()}\n")
+            f.write(f"{header_meta}{final_report.strip()}\n")
         if args.save:
             with open(args.save, "w", encoding="utf-8") as f:
-                f.write(f"# Review targets: {', '.join(labels)}\n\n{final_report.strip()}\n")
+                f.write(f"{header_meta}{final_report.strip()}\n")
             print(f"\n[saved] Review written to {args.save}")
         else:
-            print(f"\n[saved] Last review cached at {last_review_path} (run 'llm-stack fix <file>' to apply fixes)")
+            print(f"\n[saved] Last review cached at {last_review_path} (run 'llm-stack fix' to apply fixes)")
 
 
 # --- SAFE SEARCH/REPLACE FIX WORKFLOW ---
@@ -1302,17 +1303,51 @@ def _print_colored_diff(diff_lines):
             print(line, end="")
 
 
-def _resolve_fix_files(targets, exts=None):
+def _parse_review_report(filepath):
+    """Detect a saved llm-stack review report and extract its base dir and target files."""
+    if not os.path.isfile(filepath):
+        return False, None, []
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            head = [f.readline().strip() for _ in range(5)]
+    except OSError:
+        return False, None, []
+
+    base_dir = None
+    targets = []
+    found_marker = False
+    for line in head:
+        if line.startswith("# Review base:"):
+            base_dir = line.split(":", 1)[1].strip()
+            found_marker = True
+        elif line.startswith("# Review targets:"):
+            raw = line.split(":", 1)[1].strip()
+            targets = [t.strip() for t in raw.split(",") if t.strip() and t.strip() not in ("git diff", "stdin")]
+            found_marker = True
+    return found_marker, base_dir, targets
+
+
+def _resolve_fix_files(targets, exts=None, base_dir=None):
     resolved = []
     seen = set()
     for target in targets:
-        if os.path.isdir(target):
-            for _, full in _iter_directory_files(target, exts=exts):
+        candidate = target
+        if not os.path.exists(candidate) and base_dir:
+            alt = os.path.join(base_dir, target)
+            if os.path.exists(alt):
+                candidate = alt
+        if not os.path.exists(candidate):
+            alt_stack = os.path.join(STACK_DIR, target)
+            if os.path.exists(alt_stack):
+                candidate = alt_stack
+
+        if os.path.isdir(candidate):
+            for _, full in _iter_directory_files(candidate, exts=exts):
                 if full not in seen:
                     seen.add(full)
                     resolved.append(full)
-        elif os.path.isfile(target):
-            full = os.path.abspath(target)
+        elif os.path.isfile(candidate):
+            full = os.path.abspath(candidate)
             if full not in seen:
                 seen.add(full)
                 resolved.append(full)
@@ -1329,21 +1364,44 @@ def cmd_fix(args):
         print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
         sys.exit(1)
 
-    target_files = _resolve_fix_files(args.files, exts=args.ext)
+    from_file = args.from_file
+    raw_targets = list(args.files)
+    report_base = None
+
+    # Allow both `llm-stack fix run/last-review.md` and `llm-stack fix` (no args)
+    if len(raw_targets) == 1 and not from_file:
+        is_rep, rep_base, rep_targets = _parse_review_report(raw_targets[0])
+        if is_rep:
+            from_file = raw_targets[0]
+            raw_targets = rep_targets
+            report_base = rep_base
+            print(f"[info] Detected review report '{from_file}' -> targeting: {', '.join(raw_targets)}")
+
+    if not raw_targets:
+        candidate_report = from_file or os.path.join(RUN_DIR, "last-review.md")
+        if candidate_report != "-" and os.path.isfile(candidate_report):
+            is_rep, rep_base, rep_targets = _parse_review_report(candidate_report)
+            if is_rep and rep_targets:
+                from_file = candidate_report
+                raw_targets = rep_targets
+                report_base = rep_base
+                print(f"[info] Loaded targets from '{candidate_report}': {', '.join(raw_targets)}")
+
+    target_files = _resolve_fix_files(raw_targets, exts=args.ext, base_dir=report_base)
     if not target_files:
-        print("Usage: llm-stack fix <file_or_dir...> [--from review.md] [--instruction '...']")
+        print("Usage: llm-stack fix [file_or_dir...|review.md] [--from review.md] [--instruction '...']")
         sys.exit(1)
 
     # Gather review / fix instructions
     guidance_parts = []
-    if args.from_file:
-        if args.from_file == "-":
+    if from_file:
+        if from_file == "-":
             guidance_parts.append(sys.stdin.read())
         else:
-            if not os.path.isfile(args.from_file):
-                print(f"Error: review file not found '{args.from_file}'.")
+            if not os.path.isfile(from_file):
+                print(f"Error: review file not found '{from_file}'.")
                 sys.exit(1)
-            with open(args.from_file, "r", encoding="utf-8", errors="replace") as f:
+            with open(from_file, "r", encoding="utf-8", errors="replace") as f:
                 guidance_parts.append(f.read())
     elif not args.instruction:
         last_review = os.path.join(RUN_DIR, "last-review.md")
@@ -1378,16 +1436,19 @@ def cmd_fix(args):
     if args.patch:
         print(f"[mode] Unified diff patch will be saved to {args.patch}")
 
-    all_patches = []
-    no_change_rule = (
-        "- Output NO_CHANGES_NEEDED ONLY if none of the review items apply to this specific file."
-        if not args.instruction
-        else "- Always implement the user's explicit instruction using SEARCH/REPLACE blocks."
+    # Strip metadata header lines when checking which files are actually mentioned in findings
+    guidance_body = "\n".join(
+        line
+        for line in guidance.splitlines()
+        if not line.startswith("# Review base:") and not line.startswith("# Review targets:")
     )
+    guidance_body_lower = guidance_body.lower()
+
+    all_patches = []
     sys_prompt = (
         "You are a senior software engineer applying requested fixes to a source file.\n"
-        "Implement the valid fixes requested in the review or user instruction. Skip only items that "
-        "clearly contradict the actual code or are already implemented.\n"
+        "Apply every valid fix from the review or instruction that targets this file "
+        "(skip only suggestions that would break syntax, such as comments in JSON).\n"
         "Output edits using one or more exact SEARCH/REPLACE blocks in this exact format:\n"
         "<<<<<<< SEARCH\n"
         "exact verbatim lines from the file\n"
@@ -1397,12 +1458,23 @@ def cmd_fix(args):
         "Rules:\n"
         "- Every SEARCH block MUST copy existing lines from the target file verbatim (exact indentation, no line numbers).\n"
         "- Include 2-3 surrounding lines so each SEARCH block matches uniquely.\n"
-        "- Keep changes minimal and preserve existing style.\n"
-        f"{no_change_rule}"
+        "- Keep changes minimal, preserve existing style, and output valid code."
     )
 
     for fpath in target_files:
         rel_display = os.path.relpath(fpath, os.getcwd())
+        bname = os.path.basename(fpath)
+
+        # In multi-file review mode without a direct --instruction, skip files not mentioned in the findings
+        if (
+            len(target_files) > 1
+            and not args.instruction
+            and rel_display.lower() not in guidance_body_lower
+            and bname.lower() not in guidance_body_lower
+        ):
+            print(f"\n[skip] {rel_display} (not mentioned in review findings)")
+            continue
+
         with open(fpath, "r", encoding="utf-8", errors="replace") as f:
             original = f.read()
 
@@ -1412,9 +1484,11 @@ def cmd_fix(args):
 
         print(f"\n--- Generating fixes for {rel_display} ({len(original.splitlines())} lines) ---", flush=True)
         user_prompt = (
-            f"Target file: {rel_display}\n\n"
-            f"Review / Fix instructions:\n{guidance}\n\n"
-            f"Current file content:\n```\n{original}\n```"
+            f"Target file to edit: {rel_display}\n"
+            f"Focus ONLY on the review items / instructions that apply to {bname}.\n"
+            f"Generate SEARCH/REPLACE blocks for every valid improvement to {bname}.\n\n"
+            f"Review / Fix instructions:\n{guidance_body}\n\n"
+            f"Current content of {rel_display}:\n```\n{original}\n```"
         )
         t0 = time.time()
         try:
@@ -1573,7 +1647,7 @@ def build_parser():
         "fix",
         help="Generate safe SEARCH/REPLACE fixes from the last review (or --from / --instruction) with diff preview",
     )
-    p_fix.add_argument("files", nargs="+", help="File(s) or directory(ies) to fix")
+    p_fix.add_argument("files", nargs="*", help="File(s), directory(ies), or a saved review report (defaults to last review targets)")
     p_fix.add_argument("--from", dest="from_file", help="Path to a saved review file (or '-' for stdin; defaults to last review)")
     p_fix.add_argument("--instruction", "-i", default="", help="Direct fix instruction (optional if using a review)")
     p_fix.add_argument("--role", help="Force a specific role or <node>/<model> (default: auto-selected coder)")
