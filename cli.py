@@ -1062,10 +1062,14 @@ def cmd_review(args):
             lens_title, lens_desc = REVIEW_LENSES[idx % len(REVIEW_LENSES)]
         extra = f"\nAdditional requested focus: {args.focus}" if args.focus else ""
         sys_prompt = (
-            "You are a strict senior code reviewer. "
+            "You are a disciplined senior code reviewer. "
             f"Primary focus: {lens_title} ({lens_desc}).{extra}\n"
-            "Be concise and actionable: cite exact line numbers, classify each finding as "
-            "[CRITICAL], [IMPORTANT], or [SUGGESTION], and avoid generic fluff."
+            "Rules:\n"
+            "- Report ONLY real, concrete, verifiable bugs, crashes, security issues, or logic errors.\n"
+            "- Do NOT invent nitpicks, comment/docstring requests, or invalid syntax suggestions "
+            "(for example, NEVER suggest adding comments to .json files).\n"
+            "- Format every finding strictly as: `- **<exact_filename>** (Line N): [CRITICAL|IMPORTANT|SUGGESTION] <issue> — <fix>`.\n"
+            "- If a file has no real issues, omit it or write `NO_ISSUES_FOUND` rather than inventing problems."
         )
         tasks.append((rev, lens_title, sys_prompt))
         print(f"  - {rev['node']:10s} | {rev['target']:16s} ({rev['model']}) -> {lens_title}")
@@ -1081,7 +1085,7 @@ def cmd_review(args):
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": f"Review the following code:\n\n{code_text}"},
                 ],
-                "options": {"num_predict": args.max_tokens},
+                "options": {"num_predict": args.max_tokens, "temperature": 0.1},
                 "stream": False,
             },
             timeout=600.0 if args.deep else 240.0,
@@ -1154,10 +1158,12 @@ def cmd_review(args):
                 {
                     "role": "system",
                     "content": (
-                        "You are a lead developer. Merge the independent code reviews below into one concise, "
-                        "deduplicated, severity-ranked summary: "
-                        "1) [CRITICAL], 2) [IMPORTANT], 3) [SUGGESTIONS]. "
-                        "Keep exact line numbers and highlight issues flagged by multiple reviewers."
+                        "You are a skeptical lead developer. Merge the independent code reviews below into one concise, "
+                        "deduplicated summary grouped under #### CRITICAL, #### IMPORTANT, and #### SUGGESTIONS.\n"
+                        "Rules:\n"
+                        "- Discard false positives, style/comment nitpicks, and invalid suggestions (such as comments in JSON).\n"
+                        "- Prefix every bullet with the exact filename and line number: `- **<filename>** (Line N): ...`.\n"
+                        "- If no real issues remain after filtering, output `NO_ISSUES_FOUND`."
                     ),
                 },
                 {"role": "user", "content": merged_inputs},
@@ -1286,7 +1292,96 @@ def _check_syntax(filepath, content):
             return True, "JSON syntax OK"
         except Exception as exc:
             return False, f"JSON syntax error: {exc}"
+    first_line = content.splitlines()[0] if content.splitlines() else ""
+    if ext in (".sh", ".bash") or ("bash" in first_line and first_line.startswith("#!")):
+        proc = subprocess.run(["bash", "-n"], input=content, text=True, capture_output=True)
+        if proc.returncode == 0:
+            return True, "Bash syntax OK"
+        err = (proc.stderr or "").strip().splitlines()[0] if proc.stderr else "syntax error"
+        return False, f"Bash syntax error: {err}"
     return True, None
+
+
+def _token_matches_file(line, rel_display, basename):
+    """Match a filename token at path/word boundaries (avoids matching parent dir names)."""
+    for tok in (rel_display, basename):
+        if not tok:
+            continue
+        pat = r"(?<![\w./-])" + re.escape(tok) + r"(?![\w./-])"
+        if re.search(pat, line, flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def _extract_file_guidance(guidance_body, rel_display, basename):
+    """
+    Extract only the review sections/bullets that specifically target (rel_display / basename),
+    preventing cross-file bleed when fixing from a multi-file review report.
+    """
+    lines = guidance_body.splitlines()
+    blocks = []  # list of (heading, item_header, item_lines)
+    current_heading = ""
+    current_file_heading = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        if stripped.startswith("#"):
+            # Track whether this heading is a severity heading or a file heading
+            if re.search(r"\b(critical|important|suggestion|summary|review)\b", stripped, re.IGNORECASE):
+                current_heading = stripped
+                current_file_heading = ""
+            else:
+                current_file_heading = stripped
+            i += 1
+            continue
+
+        if re.match(r"^([-*]|\d+\.)\s+", stripped):
+            item_lines = [line]
+            item_header = stripped
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                nxt_s = nxt.strip()
+                if not nxt_s:
+                    # Peek ahead: keep blank line only if followed by indented continuation
+                    if i + 1 < len(lines) and (lines[i + 1].startswith("  ") or lines[i + 1].startswith("\t")):
+                        item_lines.append(nxt)
+                        i += 1
+                        continue
+                    break
+                if nxt_s.startswith("#") or re.match(r"^([-*]|\d+\.)\s+", nxt_s):
+                    # Top-level bullet (not indented) starts a new item
+                    if not (nxt.startswith("  ") or nxt.startswith("\t")):
+                        break
+                item_lines.append(nxt)
+                i += 1
+            blocks.append((current_heading, current_file_heading, item_header, item_lines))
+            continue
+
+        i += 1
+
+    matched_by_heading = {}
+    matched_count = 0
+    for heading, file_heading, item_header, item_lines in blocks:
+        # Match strictly on the bullet header or enclosing file heading (not arbitrary mentions in another file's body)
+        if _token_matches_file(item_header, rel_display, basename) or (
+            file_heading and _token_matches_file(file_heading, rel_display, basename)
+        ):
+            matched_by_heading.setdefault(heading, []).append("\n".join(item_lines))
+            matched_count += 1
+
+    if matched_count == 0:
+        return "", 0
+
+    out_parts = []
+    for heading, items in matched_by_heading.items():
+        if heading:
+            out_parts.append(heading)
+        out_parts.extend(items)
+        out_parts.append("")
+    return "\n".join(out_parts).strip(), matched_count
 
 
 def _print_colored_diff(diff_lines):
@@ -1436,13 +1531,12 @@ def cmd_fix(args):
     if args.patch:
         print(f"[mode] Unified diff patch will be saved to {args.patch}")
 
-    # Strip metadata header lines when checking which files are actually mentioned in findings
+    # Strip metadata header lines when isolating per-file findings
     guidance_body = "\n".join(
         line
         for line in guidance.splitlines()
         if not line.startswith("# Review base:") and not line.startswith("# Review targets:")
     )
-    guidance_body_lower = guidance_body.lower()
 
     all_patches = []
     sys_prompt = (
@@ -1465,15 +1559,17 @@ def cmd_fix(args):
         rel_display = os.path.relpath(fpath, os.getcwd())
         bname = os.path.basename(fpath)
 
-        # In multi-file review mode without a direct --instruction, skip files not mentioned in the findings
-        if (
-            len(target_files) > 1
-            and not args.instruction
-            and rel_display.lower() not in guidance_body_lower
-            and bname.lower() not in guidance_body_lower
-        ):
-            print(f"\n[skip] {rel_display} (not mentioned in review findings)")
-            continue
+        # Strictly isolate review findings for this file to prevent cross-file hallucinations
+        file_guidance = guidance_body
+        if from_file or not args.instruction:
+            filtered_text, matched_count = _extract_file_guidance(guidance_body, rel_display, bname)
+            if matched_count > 0:
+                file_guidance = filtered_text
+                if args.instruction:
+                    file_guidance = f"{file_guidance}\n\nAdditional user instruction:\n{args.instruction}"
+            elif len(target_files) > 1 and not args.instruction:
+                print(f"\n[skip] {rel_display} (no review findings targeting this file)")
+                continue
 
         with open(fpath, "r", encoding="utf-8", errors="replace") as f:
             original = f.read()
@@ -1485,9 +1581,8 @@ def cmd_fix(args):
         print(f"\n--- Generating fixes for {rel_display} ({len(original.splitlines())} lines) ---", flush=True)
         user_prompt = (
             f"Target file to edit: {rel_display}\n"
-            f"Focus ONLY on the review items / instructions that apply to {bname}.\n"
-            f"Generate SEARCH/REPLACE blocks for every valid improvement to {bname}.\n\n"
-            f"Review / Fix instructions:\n{guidance_body}\n\n"
+            f"Apply the valid fixes below to {bname} using SEARCH/REPLACE blocks.\n\n"
+            f"Findings / Fix instructions for {bname}:\n{file_guidance}\n\n"
             f"Current content of {rel_display}:\n```\n{original}\n```"
         )
         t0 = time.time()
@@ -1559,8 +1654,8 @@ def cmd_fix(args):
         if args.dry_run or args.patch:
             continue
 
-        if not syntax_ok and args.yes and not args.force:
-            print("  [abort] Refusing to auto-apply with --yes due to syntax error (use --force to override).")
+        if not syntax_ok and not args.force:
+            print(f"  [blocked] Refusing to write {rel_display} due to syntax error (pass --force to override).")
             continue
 
         should_apply = args.yes
