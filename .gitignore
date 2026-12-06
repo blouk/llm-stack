@@ -1,0 +1,11 @@
+# Runtime state & logs
+run/
+logs/
+
+# Personal machine configuration (copy from config.example.json)
+config.json
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo

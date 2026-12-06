@@ -1,0 +1,33 @@
+{
+  "router_host": "127.0.0.1",
+  "router_port": 11400,
+  "default_backend": "local",
+  "backends": {
+    "local": {
+      "type": "local",
+      "enabled": true,
+      "port": 11434,
+      "url": "http://127.0.0.1:11434",
+      "description": "Local Ollama GPU"
+    },
+    "remote1": {
+      "type": "ssh",
+      "enabled": false,
+      "ssh_host": "remote-alias",
+      "remote_port": 11434,
+      "local_port": 11435,
+      "url": "http://127.0.0.1:11435",
+      "description": "Remote Ollama via SSH tunnel"
+    }
+  },
+  "roles": {
+    "code-fast": {
+      "backend": "local",
+      "model": "qwen2.5-coder:7b",
+      "description": "Fast local coding model",
+      "options": {
+        "num_ctx": 16384
+      }
+    }
+  }
+}
