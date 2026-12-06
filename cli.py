@@ -1080,13 +1080,16 @@ def cmd_review(args):
 
     def _run_one(rev, lens_title, sys_prompt):
         t0 = time.time()
+        opts = {"temperature": 0.1}
+        if args.max_tokens is not None:
+            opts["num_predict"] = args.max_tokens
         payload = {
             "model": rev["target"],
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": f"Review the following code:\n\n{code_text}"},
             ],
-            "options": {"num_predict": args.max_tokens, "temperature": 0.1},
+            "options": opts,
             "stream": False,
         }
         if not args.think:
@@ -1566,7 +1569,7 @@ def cmd_fix(args):
         ">>>>>>> REPLACE\n\n"
         "Rules:\n"
         "- Every SEARCH block MUST copy existing lines from the target file verbatim (exact indentation, no line numbers).\n"
-        "- Include 2-3 surrounding lines so each SEARCH block matches uniquely.\n"
+        "- Keep each SEARCH block small (3-15 lines with 2-3 surrounding context lines); never copy the entire file into one block.\n"
         "- Keep changes minimal, preserve existing style, and output valid code."
     )
 
@@ -1601,6 +1604,9 @@ def cmd_fix(args):
             f"Current content of {rel_display}:\n```\n{original}\n```"
         )
         t0 = time.time()
+        fix_opts = {"temperature": 0.1}
+        if args.max_tokens is not None:
+            fix_opts["num_predict"] = args.max_tokens
         try:
             body, backend, model = http_post_json(
                 f"{rurl}/api/chat",
@@ -1610,7 +1616,7 @@ def cmd_fix(args):
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
-                    "options": {"num_predict": args.max_tokens, "temperature": 0.1},
+                    "options": fix_opts,
                     "think": False,
                     "stream": False,
                 },
@@ -1748,7 +1754,7 @@ def build_parser():
     p_rev.add_argument("--list-files", action="store_true", help="Preview matched files and exit without calling models")
     p_rev.add_argument("--roles", nargs="+", help="Force specific roles or <node>/<model> targets")
     p_rev.add_argument("--deep", action="store_true", help="Prefer larger models (14B+) even if slower")
-    p_rev.add_argument("--max-tokens", type=int, default=700, help="Max output tokens per review (default: 700)")
+    p_rev.add_argument("--max-tokens", type=int, default=None, help="Optional max output tokens per review (default: unlimited)")
     p_rev.add_argument("--focus", default="", help="Extra review instructions or focus area")
     p_rev.add_argument("--raw", action="store_true", help="Also print each node's raw review")
     p_rev.add_argument("--no-synth", action="store_true", help="Skip merged synthesis")
@@ -1766,7 +1772,7 @@ def build_parser():
     p_fix.add_argument("--deep", action="store_true", help="Prefer larger models (14B+) when auto-selecting")
     p_fix.add_argument("--ext", nargs="+", help="Filter directory files by extension (e.g. --ext py)")
     p_fix.add_argument("--max-chars", type=int, default=40000, help="Max file size in characters (default: 40000)")
-    p_fix.add_argument("--max-tokens", type=int, default=1500, help="Max output tokens per file (default: 1500)")
+    p_fix.add_argument("--max-tokens", type=int, default=None, help="Optional max output tokens per file (default: unlimited)")
     p_fix.add_argument("--dry-run", action="store_true", help="Preview diffs only without modifying files")
     p_fix.add_argument("--patch", help="Write unified diff to a patch file (compatible with git apply)")
     p_fix.add_argument("--yes", "-y", action="store_true", help="Apply edits without interactive confirmation")
