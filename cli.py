@@ -186,6 +186,7 @@ def start_backend(name, binfo):
         env.update(
             {
                 "OLLAMA_HOST": f"127.0.0.1:{port}",
+                "OLLAMA_CONTEXT_LENGTH": "16384",
                 "OLLAMA_FLASH_ATTENTION": "1",
                 "OLLAMA_KV_CACHE_TYPE": "q8_0",
                 "OLLAMA_KEEP_ALIVE": "15m",
