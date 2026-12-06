@@ -1621,59 +1621,89 @@ def cmd_fix(args):
             f"Findings / Fix instructions for {bname}:\n{file_guidance}\n\n"
             f"Current content of {rel_display}:\n```\n{original}\n```"
         )
-        t0 = time.time()
-        fix_opts = {"temperature": 0.1}
+        fix_opts = {"temperature": 0.0}
         if args.max_tokens is not None:
             fix_opts["num_predict"] = args.max_tokens
-        try:
-            body, backend, model = http_post_json(
-                f"{rurl}/api/chat",
-                {
-                    "model": fixer_target,
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "options": fix_opts,
-                    "think": False,
-                    "stream": False,
-                },
-                timeout=420.0,
-            )
-        except Exception as exc:
-            print(f"  [ERR] Model call failed: {exc}")
-            continue
 
-        wall = time.time() - t0
-        eval_c = body.get("eval_count", 0)
-        eval_ns = body.get("eval_duration", 0)
-        tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
-        raw_reply = body.get("message", {}).get("content", "").strip()
-        print(f"  [{backend}:{model}] {eval_c} tok @ {tps:.1f} tok/s ({wall:.1f}s)")
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
 
-        if "NO_CHANGES_NEEDED" in raw_reply and "<<<<<<< SEARCH" not in raw_reply:
-            print("  No changes needed.")
-            continue
+        updated = None
+        applied = 0
+        raw_reply = ""
+        for attempt in (1, 2):
+            t0 = time.time()
+            try:
+                body, backend, model = http_post_json(
+                    f"{rurl}/api/chat",
+                    {
+                        "model": fixer_target,
+                        "messages": messages,
+                        "options": fix_opts,
+                        "think": False,
+                        "stream": False,
+                    },
+                    timeout=420.0,
+                )
+            except Exception as exc:
+                print(f"  [ERR] Model call failed: {exc}")
+                break
 
-        blocks = _parse_search_replace_blocks(raw_reply)
-        if blocks:
-            updated, applied, skipped = _apply_search_replace_blocks(original, blocks)
-            if applied == 0 or updated == original:
-                print(f"  No edits could be applied ({skipped} block(s) did not match).")
-                if args.raw:
-                    print(raw_reply)
-                continue
-        else:
-            fallback = _extract_full_file_fallback(raw_reply, original)
-            if fallback is not None and fallback != original:
-                print("  [info] Model returned a full rewritten file; computing unified diff...")
-                updated = fallback
-                applied = 1
+            wall = time.time() - t0
+            eval_c = body.get("eval_count", 0)
+            eval_ns = body.get("eval_duration", 0)
+            tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
+            raw_reply = (body.get("message", {}).get("content") or "").strip()
+            attempt_lbl = "" if attempt == 1 else " (retry)"
+            print(f"  [{backend}:{model}]{attempt_lbl} {eval_c} tok @ {tps:.1f} tok/s ({wall:.1f}s)")
+
+            if "NO_CHANGES_NEEDED" in raw_reply and "<<<<<<< SEARCH" not in raw_reply:
+                print("  No changes needed.")
+                updated = original
+                break
+
+            blocks = _parse_search_replace_blocks(raw_reply)
+            if blocks:
+                cand, n_app, n_skip = _apply_search_replace_blocks(original, blocks)
+                if n_app > 0 and cand != original:
+                    updated = cand
+                    applied = n_app
+                    break
+                retry_reason = f"Your SEARCH blocks did not match verbatim ({n_skip} failed)."
             else:
-                print("  [warn] Model returned no valid SEARCH/REPLACE blocks or full file.")
+                fallback = _extract_full_file_fallback(raw_reply, original)
+                if fallback is not None and fallback != original:
+                    print("  [info] Model returned a full rewritten file; computing unified diff...")
+                    updated = fallback
+                    applied = 1
+                    break
+                retry_reason = (
+                    "Your output contained neither valid <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks "
+                    "nor a complete rewritten file."
+                )
+
+            if attempt == 1:
+                print(f"  [retry] {retry_reason} Requesting strict format...")
+                messages.append({"role": "assistant", "content": raw_reply})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"{retry_reason}\n"
+                            "Retry now: output ONLY exact <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks "
+                            "(copying original lines verbatim, 3-15 lines each), with no prose."
+                        ),
+                    }
+                )
+            else:
+                print(f"  [warn] Still no applicable edits after retry ({retry_reason}).")
                 if args.raw:
                     print(raw_reply)
-                continue
+
+        if updated is None or updated == original:
+            continue
 
         syntax_ok, syntax_msg = _check_syntax(fpath, updated)
         if syntax_msg:
