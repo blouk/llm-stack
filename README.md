@@ -1,63 +1,84 @@
 # llm-stack
 
-Routeur unifié (compatible **OpenAI `/v1`** et **Ollama `/api`**) et outil CLI zéro-dépendance (Python 3 stdlib) pour orchestrer plusieurs instances **Ollama** sur une ou plusieurs machines (local, tunnels SSH chiffrés, ou endpoints HTTP LAN).
+Zero-dependency multi-machine **Ollama** router and CLI (Python 3 stdlib only) exposing a single unified endpoint compatible with both the **OpenAI API (`/v1`)** and the **Ollama API (`/api`)**.
 
-## Fonctionnalités
+Orchestrate multiple local and remote Ollama instances (via encrypted SSH tunnels or direct LAN HTTP endpoints), route requests by role, and run dynamic parallel multi-machine code reviews.
 
-- **Point d'entrée unique** sur `http://127.0.0.1:11400` (streaming SSE/NDJSON, compatible Continue, Cline, Roo Code, Open WebUI, SDK OpenAI et clients Ollama).
-- **Routage par rôles** (`code-fast`, `chat-general`, `architect-14b`, etc.) ou par préfixe explicite (`<machine>/<modele>`).
-- **Gestion dynamique des machines à chaud** : ajout, désactivation/réactivation et suppression sans redémarrer le routeur, avec attribution automatique des ports locaux pour les tunnels SSH.
-- **Zéro dépendance externe** : Python 3 standard + `ssh` + `ollama`.
+## Features
+
+- **Unified API endpoint** on `http://127.0.0.1:11400` with full streaming (SSE & NDJSON), compatible with OpenAI clients (Continue, Cline, Roo Code, Open WebUI, OpenAI SDK) and native Ollama clients.
+- **Role-based & explicit routing**: call logical roles (`code-fast`, `chat-general`, `architect-14b`, …) or target any backend directly with `<node>/<model>`.
+- **Dynamic hot-plug node management**: add, disable, re-enable, or remove machines without restarting the router, with automatic local port allocation for SSH tunnels.
+- **Dynamic parallel multi-machine code review** (`llm-stack review`): automatically discovers all online machines, assigns complementary review lenses in parallel across available GPUs, and synthesizes a unified severity-ranked report using the fastest responsive node.
+- **Zero external dependencies**: requires only Python 3 standard library, `ssh`, and `ollama`.
 
 ## Installation
 
 ```bash
 chmod +x llm-stack router.py cli.py
 ln -sf "$(pwd)/llm-stack" ~/.local/bin/llm-stack
-cp config.example.json config.json   # puis adaptez vos machines, ou utilisez `llm-stack node add`
+cp config.example.json config.json   # edit manually, or use `llm-stack node add`
 ```
 
-*(Note : `config.json`, `run/` et `logs/` sont dans `.gitignore` pour ne jamais versionner vos hôtes/IP personnels ni l'état runtime.)*
+> **Note:** `config.json`, `run/`, and `logs/` are listed in `.gitignore` so personal hostnames, IPs, and runtime state are never committed.
 
-## Utilisation
+## Usage
 
-### Cycle de vie
+### Stack lifecycle
 ```bash
-llm-stack start          # Démarre Ollama local + tunnels SSH actifs + routeur :11400
-llm-stack status         # État des machines, modèles installés et VRAM utilisée
-llm-stack test           # Benchmark tok/s sur les machines actives
-llm-stack warmup         # Précharge les modèles en mémoire
-llm-stack stop           # Arrête proprement routeur, tunnels SSH et Ollama local
-llm-stack logs           # Affiche les derniers logs
+llm-stack start          # Start local Ollama + enabled SSH tunnels + unified router (:11400)
+llm-stack status         # Show node status, installed models, VRAM allocation, and roles
+llm-stack test           # Run tok/s benchmarks across active machines via the router
+llm-stack warmup         # Preload default (or specified) roles into GPU memory
+llm-stack stop           # Stop router, all managed SSH tunnels, and local Ollama
+llm-stack restart        # Restart the full stack
+llm-stack logs           # Show recent logs
 ```
 
-### Gérer les machines (à chaud)
+### Manage machines dynamically (hot-reload, no router restart)
 ```bash
 llm-stack node list
-llm-stack node add lou --ssh lou --desc "PC Linux RX 5600 XT"
-llm-stack node add gpu2 --ssh user@192.168.1.50 --ssh-port 2222 --desc "Serveur distant"
-llm-stack node add lan1 --url http://192.168.1.60:11434 --desc "Ollama LAN direct"
 
-llm-stack node disable lou   # Ferme le tunnel sans supprimer la config
-llm-stack node enable lou    # Réouvre le tunnel immédiatement
-llm-stack node remove gpu2   # Ferme le tunnel et nettoie les rôles associés
+# Add a remote machine over an encrypted SSH tunnel (auto-assigns local port >= 11435)
+llm-stack node add gpu2 --ssh user@192.168.1.50 --desc "Remote Linux GPU"
+llm-stack node add mac --ssh mac-alias --ssh-port 2222 --desc "Mac Studio"
+
+# Add a direct LAN HTTP endpoint (no SSH tunnel)
+llm-stack node add lan1 --url http://192.168.1.60:11434 --desc "LAN Ollama"
+
+# Temporarily disable / re-enable a machine (closes/reopens its tunnel, keeps config)
+llm-stack node disable gpu2
+llm-stack node enable gpu2
+
+# Permanently remove a machine (closes its tunnel and cleans up associated roles)
+llm-stack node remove gpu2
 ```
 
-### Gérer les rôles
+### Manage roles
 ```bash
 llm-stack role list
-llm-stack role add architect-14b lou qwen2.5-coder:14b --ctx 8192
+llm-stack role add architect-14b gpu2 qwen2.5-coder:14b --ctx 8192
 llm-stack role remove architect-14b
 ```
 
-### Appels directs & démo multi-agents
+### Direct prompts, parallel code review & multi-agent delegation
 ```bash
-llm-stack ask code-fast "Ecris un script bash de backup"
-llm-stack delegate "Creer une API FastAPI de todo list avec SQLite"
+# Query a role or <node>/<model> directly with live streaming
+llm-stack ask code-fast "Write a bash incremental backup script"
+
+# Dynamic parallel review across all currently online machines + merged synthesis
+llm-stack review router.py
+llm-stack review router.py --deep                # prefer larger models (14B+)
+llm-stack review --diff --focus "concurrency and error handling"
+llm-stack review router.py --raw                 # also print each machine's raw review
+llm-stack review router.py --roles code-fast lou-7b
+
+# Two-stage delegation demo (architect-14b plans -> code-fast implements)
+llm-stack delegate "Create a FastAPI todo list API backed by SQLite"
 ```
 
-## Configuration des clients
+## Client configuration
 
-- **API OpenAI compatible** : `http://127.0.0.1:11400/v1` (clé API : n'importe quelle chaîne, ex. `local`)
-- **API Ollama** : `http://127.0.0.1:11400`
-- **Modèles** : utilisez les noms de rôles (`code-fast`, `architect-14b`, …) ou `<machine>/<modele>`.
+- **OpenAI-compatible base URL**: `http://127.0.0.1:11400/v1` (API key: any non-empty string, e.g. `local`)
+- **Native Ollama base URL**: `http://127.0.0.1:11400`
+- **Model names**: any configured role (`code-fast`, `architect-14b`, …) or `<node>/<model>`.

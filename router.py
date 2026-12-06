@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Routeur unifie OpenAI + Ollama multi-machines dynamique.
-Zero dependance externe (Python 3 stdlib uniquement).
-Recharge config.json a chaud a chaque requete.
+Unified dynamic multi-machine OpenAI + Ollama HTTP router.
+Zero external dependencies (Python 3 standard library only).
+Hot-reloads config.json on every request.
 """
 
 import http.client

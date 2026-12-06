@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-CLI unifie pour llm-stack :
-- Gestion du cycle de vie : start | stop | restart | status | logs
-- Gestion dynamique des machines : node list|add|remove|enable|disable
-- Gestion dynamique des roles : role list|add|remove
-- Usage & tests : warmup | test | ask | delegate
+Unified CLI for llm-stack:
+- Lifecycle management: start | stop | restart | status | logs
+- Dynamic machine management: node list|add|remove|enable|disable
+- Dynamic role management: role list|add|remove
+- Usage & workflows: warmup | test | ask | delegate | review
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import glob
 import json
 import os
@@ -44,7 +45,7 @@ def ensure_dirs():
 def ensure_config():
     if not os.path.exists(CONFIG_PATH) and os.path.exists(EXAMPLE_CONFIG_PATH):
         shutil.copyfile(EXAMPLE_CONFIG_PATH, CONFIG_PATH)
-        print(f"[init] {CONFIG_PATH} cree depuis {EXAMPLE_CONFIG_PATH}")
+        print(f"[init] Created {CONFIG_PATH} from {EXAMPLE_CONFIG_PATH}")
 
 
 def load_config():
@@ -134,7 +135,7 @@ def stop_pidfile(label, pid_filename):
             if pid_alive(pid):
                 os.kill(pid, signal.SIGKILL)
             stopped = True
-            print(f"[{label}] Arrete (PID {pid})")
+            print(f"[{label}] Stopped (PID {pid})")
         except OSError:
             pass
     try:
@@ -161,7 +162,7 @@ def find_free_local_port(cfg, start_port=11435):
                 if s.connect_ex(("127.0.0.1", port)) != 0:
                     return port
         port += 1
-    raise RuntimeError("Aucun port local libre trouve")
+    raise RuntimeError("No free local port found")
 
 
 def start_backend(name, binfo):
@@ -170,15 +171,15 @@ def start_backend(name, binfo):
     url = binfo["url"].rstrip("/")
 
     if not is_enabled(binfo):
-        print(f"[{name}] Desactive (ignore)")
+        print(f"[{name}] Disabled (skipped)")
         return True
 
     if btype == "local":
         port = int(binfo.get("port", 11434))
         if http_is_up(f"{url}/api/version"):
-            print(f"[{name}] Ollama local deja actif sur {url}")
+            print(f"[{name}] Local Ollama already running at {url}")
             return True
-        print(f"[{name}] Demarrage Ollama local sur 127.0.0.1:{port}...")
+        print(f"[{name}] Starting local Ollama on 127.0.0.1:{port}...")
         env = os.environ.copy()
         env.update(
             {
@@ -204,12 +205,12 @@ def start_backend(name, binfo):
         if wait_http(f"{url}/api/version", max_tries=30):
             print(f"[{name}] OK -> {url}")
             return True
-        print(f"[{name}] ERREUR: Ollama ne repond pas (voir {log_path})")
+        print(f"[{name}] ERROR: local Ollama did not respond (see {log_path})")
         return False
 
     if btype == "ssh":
         if http_is_up(f"{url}/api/version"):
-            print(f"[{name}] Tunnel SSH deja actif sur {url}")
+            print(f"[{name}] SSH tunnel already active at {url}")
             return True
         stop_pidfile(name, f"tunnel-{name}.pid")
         ssh_host = binfo["ssh_host"]
@@ -229,7 +230,7 @@ def start_backend(name, binfo):
             cmd += ["-p", str(ssh_port)]
         cmd += ["-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}", ssh_host]
 
-        print(f"[{name}] Ouverture tunnel SSH (127.0.0.1:{local_port} -> {ssh_host}:{remote_port})...")
+        print(f"[{name}] Opening SSH tunnel (127.0.0.1:{local_port} -> {ssh_host}:{remote_port})...")
         log_path = os.path.join(LOG_DIR, f"tunnel-{name}.log")
         with open(log_path, "ab") as lf:
             proc = subprocess.Popen(
@@ -244,14 +245,14 @@ def start_backend(name, binfo):
         if wait_http(f"{url}/api/version", max_tries=20):
             print(f"[{name}] OK -> {url} (via SSH {ssh_host})")
             return True
-        print(f"[{name}] ATTENTION: tunnel ouvert mais service distant muet sur {url} (voir {log_path})")
+        print(f"[{name}] WARNING: tunnel opened but remote service did not respond at {url} (see {log_path})")
         return False
 
     # type == "http"
     if http_is_up(f"{url}/api/tags") or http_is_up(f"{url}/v1/models"):
-        print(f"[{name}] Endpoint HTTP direct joignable -> {url}")
+        print(f"[{name}] Direct HTTP endpoint reachable -> {url}")
         return True
-    print(f"[{name}] ATTENTION: endpoint HTTP direct injoignable -> {url}")
+    print(f"[{name}] WARNING: direct HTTP endpoint unreachable -> {url}")
     return False
 
 
@@ -272,9 +273,9 @@ def start_router(cfg):
     ensure_dirs()
     rurl = router_url(cfg)
     if http_is_up(f"{rurl}/health"):
-        print(f"[router] Routeur deja actif sur {rurl}")
+        print(f"[router] Router already running at {rurl}")
         return True
-    print(f"[router] Demarrage du routeur unifie sur {rurl}...")
+    print(f"[router] Starting unified router at {rurl}...")
     log_path = os.path.join(LOG_DIR, "router.log")
     with open(log_path, "ab") as lf:
         proc = subprocess.Popen(
@@ -289,7 +290,7 @@ def start_router(cfg):
     if wait_http(f"{rurl}/health", max_tries=20):
         print(f"[router] OK -> {rurl} (OpenAI: /v1 | Ollama: /api)")
         return True
-    print(f"[router] ERREUR: le routeur ne repond pas (voir {log_path})")
+    print(f"[router] ERROR: router did not respond (see {log_path})")
     return False
 
 
@@ -336,7 +337,7 @@ def cmd_status():
             print(f"--- {name} [{btype} | DISABLED] ({url}) ---")
             if desc:
                 print(f"  Info : {desc}")
-            print("  (desactive)")
+            print("  (disabled)")
             continue
 
         tags = http_get_json(f"{url}/api/tags")
@@ -346,10 +347,10 @@ def cmd_status():
         if desc:
             print(f"  Info : {desc}")
         if tags is None:
-            print("  (hors ligne)")
+            print("  (offline)")
             continue
         names = [m["name"] for m in tags.get("models", [])]
-        print(f"  Modeles installes ({len(names)}) : {', '.join(names) if names else 'aucun'}")
+        print(f"  Installed models ({len(names)}) : {', '.join(names) if names else 'none'}")
         loaded = (ps or {}).get("models", [])
         if loaded:
             for m in loaded:
@@ -357,18 +358,18 @@ def cmd_status():
                 vram_gb = m.get("size_vram", 0) / (1024**3)
                 pct = (vram_gb / size_gb * 100) if size_gb > 0 else 0
                 print(
-                    f"  Charge en memoire : {m['name']} "
-                    f"({size_gb:.1f} Go total, {vram_gb:.1f} Go VRAM = {pct:.0f}% GPU)"
+                    f"  Loaded in memory  : {m['name']} "
+                    f"({size_gb:.1f} GB total, {vram_gb:.1f} GB VRAM = {pct:.0f}% GPU)"
                 )
         else:
-            print("  Charge en memoire : aucun (a froid)")
+            print("  Loaded in memory  : none (cold)")
 
-    print(f"\n--- Roles disponibles sur {rurl} ---")
+    print(f"\n--- Available roles on {rurl} ---")
     backends = cfg.get("backends", {})
     for rname, rinfo in cfg.get("roles", {}).items():
         bname = rinfo["backend"]
         b_ok = bname in backends and is_enabled(backends[bname])
-        flag = "" if b_ok else " [BACKEND DESACTIVE]"
+        flag = "" if b_ok else " [BACKEND DISABLED]"
         ctx = rinfo.get("options", {}).get("num_ctx", "-")
         print(f"  {rname:15s} -> {bname:10s} : {rinfo['model']} (ctx={ctx}){flag}")
 
@@ -377,7 +378,7 @@ def cmd_status():
 
 def cmd_node_list():
     cfg = load_config()
-    print(f"{'NOM':14s} {'ETAT':10s} {'TYPE':6s} {'ONLINE':7s} {'ENDPOINT':26s} {'CIBLE / DESCRIPTION'}")
+    print(f"{'NAME':14s} {'STATE':10s} {'TYPE':6s} {'ONLINE':7s} {'ENDPOINT':26s} {'TARGET / DESCRIPTION'}")
     print("-" * 95)
     for name, binfo in cfg.get("backends", {}).items():
         enabled = is_enabled(binfo)
@@ -402,16 +403,16 @@ def cmd_node_add(args):
     cfg = load_config()
     name = args.name.lower()
     if not NAME_RE.match(name):
-        print(f"Erreur: nom de machine invalide '{name}' (utiliser a-z, 0-9, -, _).")
+        print(f"Error: invalid node name '{name}' (allowed: a-z, 0-9, -, _).")
         sys.exit(1)
 
     backends = cfg.setdefault("backends", {})
     if name in backends and not args.replace:
-        print(f"Erreur: la machine '{name}' existe deja (utilisez --replace pour l'ecraser).")
+        print(f"Error: node '{name}' already exists (use --replace to overwrite).")
         sys.exit(1)
 
     if bool(args.ssh) == bool(args.url):
-        print("Erreur: specifiez exactement une option parmi --ssh <hote_ssh> OU --url <http://host:port>.")
+        print("Error: specify exactly one of --ssh <ssh_host> OR --url <http://host:port>.")
         sys.exit(1)
 
     if args.ssh:
@@ -423,25 +424,25 @@ def cmd_node_add(args):
             "remote_port": args.remote_port,
             "local_port": local_port,
             "url": f"http://127.0.0.1:{local_port}",
-            "description": args.desc or f"Machine distante via SSH ({args.ssh})",
+            "description": args.desc or f"Remote machine via SSH ({args.ssh})",
         }
         if args.ssh_port:
             entry["ssh_port"] = args.ssh_port
     else:
         parsed = urllib.parse.urlparse(args.url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            print(f"Erreur: URL invalide '{args.url}' (exemple: http://192.168.129.220:11434)")
+            print(f"Error: invalid URL '{args.url}' (example: http://192.168.1.50:11434)")
             sys.exit(1)
         entry = {
             "type": "http",
             "enabled": True,
             "url": args.url.rstrip("/"),
-            "description": args.desc or f"Endpoint HTTP direct ({args.url})",
+            "description": args.desc or f"Direct HTTP endpoint ({args.url})",
         }
 
     backends[name] = entry
     save_config(cfg)
-    print(f"Machine '{name}' ajoutee dans {CONFIG_PATH} -> {entry['url']}")
+    print(f"Node '{name}' added to {CONFIG_PATH} -> {entry['url']}")
 
     if http_is_up(f"{router_url(cfg)}/health") or args.connect:
         ok = start_backend(name, entry)
@@ -449,9 +450,9 @@ def cmd_node_add(args):
             tags = http_get_json(f"{entry['url']}/api/tags")
             models = [m["name"] for m in (tags or {}).get("models", [])]
             if models:
-                print(f"  Modeles detectes sur '{name}' : {', '.join(models)}")
-                print(f"  Utilisable immediatement via '{name}/{models[0]}'")
-                print(f"  Pour creer un role dedie : llm-stack role add mon-role {name} {models[0]}")
+                print(f"  Detected models on '{name}' : {', '.join(models)}")
+                print(f"  Available immediately via '{name}/{models[0]}'")
+                print(f"  Create a dedicated role: llm-stack role add my-role {name} {models[0]}")
 
 
 def cmd_node_remove(args):
@@ -459,10 +460,10 @@ def cmd_node_remove(args):
     name = args.name.lower()
     backends = cfg.get("backends", {})
     if name not in backends:
-        print(f"Erreur: machine '{name}' introuvable.")
+        print(f"Error: node '{name}' not found.")
         sys.exit(1)
     if name == "local" and not args.force:
-        print("Erreur: utilisez 'llm-stack node disable local' ou ajoutez --force pour supprimer 'local'.")
+        print("Error: use 'llm-stack node disable local' or pass --force to remove 'local'.")
         sys.exit(1)
 
     binfo = backends[name]
@@ -481,9 +482,9 @@ def cmd_node_remove(args):
         cfg["default_backend"] = next(iter(backends.keys()))
 
     save_config(cfg)
-    print(f"Machine '{name}' retiree de {CONFIG_PATH}.")
+    print(f"Node '{name}' removed from {CONFIG_PATH}.")
     if removed_roles:
-        print(f"Roles associes supprimes : {', '.join(removed_roles)}")
+        print(f"Removed associated roles: {', '.join(removed_roles)}")
 
 
 def cmd_node_toggle(name, enable):
@@ -491,19 +492,19 @@ def cmd_node_toggle(name, enable):
     name = name.lower()
     backends = cfg.get("backends", {})
     if name not in backends:
-        print(f"Erreur: machine '{name}' introuvable.")
+        print(f"Error: node '{name}' not found.")
         sys.exit(1)
 
     backends[name]["enabled"] = enable
     save_config(cfg)
 
     if enable:
-        print(f"Machine '{name}' activee.")
+        print(f"Node '{name}' enabled.")
         if http_is_up(f"{router_url(cfg)}/health"):
             start_backend(name, backends[name])
     else:
         stop_backend(name, backends[name])
-        print(f"Machine '{name}' desactivee (configuration conservee).")
+        print(f"Node '{name}' disabled (configuration preserved).")
 
 
 # --- ROLE MANAGEMENT ---
@@ -511,7 +512,7 @@ def cmd_node_toggle(name, enable):
 def cmd_role_list():
     cfg = load_config()
     backends = cfg.get("backends", {})
-    print(f"{'ROLE':16s} {'MACHINE':12s} {'ETAT':10s} {'CTX':7s} {'MODELE'}")
+    print(f"{'ROLE':16s} {'NODE':12s} {'STATE':10s} {'CTX':7s} {'MODEL'}")
     print("-" * 85)
     for rname, rinfo in cfg.get("roles", {}).items():
         bname = rinfo["backend"]
@@ -526,23 +527,23 @@ def cmd_role_add(args):
     rname = args.role.lower()
     bname = args.node.lower()
     if not NAME_RE.match(rname):
-        print(f"Erreur: nom de role invalide '{rname}'.")
+        print(f"Error: invalid role name '{rname}'.")
         sys.exit(1)
     if bname not in cfg.get("backends", {}):
-        print(f"Erreur: machine '{bname}' inconnue. Machines configurees: {', '.join(cfg.get('backends', {}).keys())}")
+        print(f"Error: unknown node '{bname}'. Configured nodes: {', '.join(cfg.get('backends', {}).keys())}")
         sys.exit(1)
 
     entry = {
         "backend": bname,
         "model": args.model,
-        "description": args.desc or f"Role {rname} sur {bname} ({args.model})",
+        "description": args.desc or f"Role {rname} on {bname} ({args.model})",
     }
     if args.ctx:
         entry["options"] = {"num_ctx": args.ctx}
 
     cfg.setdefault("roles", {})[rname] = entry
     save_config(cfg)
-    print(f"Role '{rname}' configure -> {bname}:{args.model} (actif immediatement)")
+    print(f"Role '{rname}' configured -> {bname}:{args.model} (active immediately)")
 
 
 def cmd_role_remove(args):
@@ -550,11 +551,11 @@ def cmd_role_remove(args):
     rname = args.role.lower()
     roles = cfg.get("roles", {})
     if rname not in roles:
-        print(f"Erreur: role '{rname}' introuvable.")
+        print(f"Error: role '{rname}' not found.")
         sys.exit(1)
     del roles[rname]
     save_config(cfg)
-    print(f"Role '{rname}' supprime.")
+    print(f"Role '{rname}' removed.")
 
 
 # --- BENCHMARK / CHAT / DELEGATE ---
@@ -614,8 +615,8 @@ def cmd_test(target_roles):
                 seen_backends.add(b)
         target_roles = defaults
 
-    prompt = "Reponds en exactement 2 phrases courtes en francais: qu'est-ce qu'un tunnel SSH ?"
-    print(f"=== BENCHMARK ROUTEUR UNIFIE ({rurl}) ===\n")
+    prompt = "Answer in exactly 2 short sentences: what is an SSH tunnel?"
+    print(f"=== UNIFIED ROUTER BENCHMARK ({rurl}) ===\n")
     for role in target_roles:
         t0 = time.time()
         try:
@@ -635,13 +636,13 @@ def cmd_test(target_roles):
             tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
             ans = body.get("message", {}).get("content", "").strip().replace("\n", " ")
             print(f"[{role}] -> {backend}:{model}")
-            print(f"  Vitesse : {tps:.1f} tok/s | Tokens : {eval_c} | Chargement : {load_s:.1f}s | Total : {wall:.1f}s")
-            print(f"  Reponse : {ans[:180]}")
+            print(f"  Speed    : {tps:.1f} tok/s | Tokens : {eval_c} | Load : {load_s:.1f}s | Total : {wall:.1f}s")
+            print(f"  Response : {ans[:180]}")
             print()
         except Exception as exc:
-            print(f"[{role}] ERREUR : {exc}\n")
+            print(f"[{role}] ERROR: {exc}\n")
 
-    print("--- Etat VRAM apres benchmark ---")
+    print("--- VRAM status after benchmark ---")
     for name, binfo in backends.items():
         if not is_enabled(binfo):
             continue
@@ -650,7 +651,7 @@ def cmd_test(target_roles):
             size_gb = m.get("size", 0) / (1024**3)
             vram_gb = m.get("size_vram", 0) / (1024**3)
             pct = (vram_gb / size_gb * 100) if size_gb > 0 else 0
-            print(f"  {name:14s} | {m['name']:30s} | {vram_gb:.1f}/{size_gb:.1f} Go VRAM ({pct:.0f}% GPU)")
+            print(f"  {name:14s} | {m['name']:30s} | {vram_gb:.1f}/{size_gb:.1f} GB VRAM ({pct:.0f}% GPU)")
 
 
 def cmd_warmup(roles):
@@ -659,16 +660,16 @@ def cmd_warmup(roles):
     if not roles:
         roles = [r for r in ("code-fast", "lou-7b") if r in cfg.get("roles", {})]
     for role in roles:
-        print(f"Prechargement de '{role}'...", flush=True)
+        print(f"Preloading '{role}'...", flush=True)
         try:
             _, backend, model = http_post_json(
                 f"{rurl}/api/generate",
                 {"model": role, "prompt": "", "stream": False},
                 timeout=180.0,
             )
-            print(f"  OK -> {backend}:{model} charge en memoire.")
+            print(f"  OK -> {backend}:{model} loaded in memory.")
         except Exception as exc:
-            print(f"  ERREUR sur {role}: {exc}")
+            print(f"  ERROR on {role}: {exc}")
 
 
 def cmd_ask(role, prompt_parts):
@@ -679,39 +680,345 @@ def cmd_ask(role, prompt_parts):
 def cmd_delegate(task_parts):
     cfg = load_config()
     task = " ".join(task_parts)
-    print("=== ETAPE 1 : Sous-agent Architecte 14B ===")
+    print("=== STAGE 1: Architect Sub-Agent (architect-14b) ===")
     plan = stream_chat(
         cfg,
         "architect-14b",
         [
             {
                 "role": "system",
-                "content": "Tu es un architecte logiciel concis. Produis un plan technique court (5 points max) et les cas limites a gerer, sans ecrire le code complet.",
+                "content": "You are a concise software architect. Produce a short technical plan (max 5 bullet points) and key edge cases to handle, without writing full code.",
             },
             {"role": "user", "content": task},
         ],
     )
-    print("\n=== ETAPE 2 : Agent Code Rapide ===")
+    print("\n=== STAGE 2: Fast Coding Agent (code-fast) ===")
     stream_chat(
         cfg,
         "code-fast",
         [
             {
                 "role": "system",
-                "content": "Tu es un developpeur expert. Implemente proprement la tache en suivant exactement le plan d'architecture fourni.",
+                "content": "You are an expert developer. Implement the task cleanly following the provided architecture plan.",
             },
             {
                 "role": "user",
-                "content": f"Tache:\n{task}\n\nPlan valide par l'architecte:\n{plan}\n\nEcris le code complet et propre.",
+                "content": f"Task:\n{task}\n\nApproved architecture plan:\n{plan}\n\nWrite the complete, clean implementation.",
             },
         ],
     )
 
 
+# --- DYNAMIC MULTI-MACHINE PARALLEL CODE REVIEW ---
+
+REVIEW_LENSES = [
+    (
+        "Bugs & edge cases",
+        "logic bugs, edge cases, error handling, resource or process leaks",
+    ),
+    (
+        "Security & architecture",
+        "security vulnerabilities, input validation, networking, concurrency/race conditions, and design quality",
+    ),
+    (
+        "Performance & reliability",
+        "bottlenecks, timeouts, streaming/memory behavior, and fault resilience",
+    ),
+    (
+        "Maintainability & portability",
+        "readability, Linux/WSL portability, configuration handling, and technical debt",
+    ),
+]
+
+
+def _model_review_score(model_name, role_name="", deep=False):
+    text = f"{role_name} {model_name}".lower()
+    m = re.search(r"(\d+(?:\.\d+)?)b\b", text)
+    size = float(m.group(1)) if m else 7.0
+    if not deep:
+        # Favor models that stay fast in VRAM (7B-9B sweet spot); penalize slow CPU-offload 14B+ unless --deep
+        if size > 10.0:
+            score = 6.0 - (size - 10.0) * 0.2
+        else:
+            score = size
+    else:
+        score = size
+    if "coder" in text or "code" in text:
+        score += 3.0
+    if "16k" in text:
+        score += 1.0
+    if deep and "architect" in text:
+        score += 2.0
+    if "uncensored" in text:
+        score -= 2.0
+    if "embed" in text:
+        score -= 100.0
+    return score
+
+
+def _probe_online_backends(cfg):
+    backends = cfg.get("backends", {})
+    online = {}
+
+    def _probe(name, binfo):
+        tags = http_get_json(f"{binfo['url']}/api/tags", timeout=2.0)
+        return name, tags
+
+    enabled_items = [(n, b) for n, b in backends.items() if is_enabled(b)]
+    if not enabled_items:
+        return online
+
+    with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
+        futs = [pool.submit(_probe, n, b) for n, b in enabled_items]
+        for fut in as_completed(futs):
+            name, tags = fut.result()
+            if tags is not None:
+                online[name] = [m["name"] for m in tags.get("models", [])]
+            else:
+                print(f"[skip] Node '{name}' offline (ignored)")
+    return online
+
+
+def _discover_reviewers(cfg, explicit_roles=None, deep=False):
+    backends = cfg.get("backends", {})
+    roles = cfg.get("roles", {})
+    online = _probe_online_backends(cfg)
+    reviewers = []
+
+    if explicit_roles:
+        for req in explicit_roles:
+            if req in roles:
+                bname = roles[req]["backend"]
+                model = roles[req]["model"]
+                if bname in online:
+                    reviewers.append({"node": bname, "target": req, "model": model})
+                else:
+                    print(f"[skip] Role '{req}' skipped (node '{bname}' offline or disabled)")
+            elif "/" in req:
+                bname, model = req.split("/", 1)
+                if bname in online:
+                    reviewers.append({"node": bname, "target": req, "model": model})
+                else:
+                    print(f"[skip] Target '{req}' skipped (node '{bname}' offline or disabled)")
+            else:
+                print(f"[skip] Unknown role '{req}'")
+        return reviewers
+
+    # Auto-pick the best reviewer on every live machine
+    for bname, binfo in backends.items():
+        if bname not in online:
+            continue
+        installed = online[bname]
+        if not installed:
+            print(f"[skip] Node '{bname}' online but has no installed models")
+            continue
+
+        # 1. Explicit per-node review_role override if configured
+        pref_role = binfo.get("review_role")
+        if pref_role and pref_role in roles and roles[pref_role]["backend"] == bname:
+            reviewers.append(
+                {"node": bname, "target": pref_role, "model": roles[pref_role]["model"]}
+            )
+            continue
+
+        # 2. Best role configured for this machine whose model is installed
+        node_roles = [
+            (rname, rinfo)
+            for rname, rinfo in roles.items()
+            if rinfo.get("backend") == bname and rinfo.get("model") in installed
+        ]
+        if node_roles:
+            best_rname, best_rinfo = max(
+                node_roles,
+                key=lambda item: _model_review_score(item[1]["model"], item[0], deep=deep),
+            )
+            reviewers.append(
+                {"node": bname, "target": best_rname, "model": best_rinfo["model"]}
+            )
+            continue
+
+        # 3. Fallback: best installed model directly via <node>/<model>
+        best_model = max(installed, key=lambda m: _model_review_score(m, deep=deep))
+        reviewers.append(
+            {"node": bname, "target": f"{bname}/{best_model}", "model": best_model}
+        )
+
+    return reviewers
+
+
+def _collect_review_input(args):
+    chunks = []
+    if args.diff:
+        proc = subprocess.run(["git", "diff"], capture_output=True, text=True)
+        diff_txt = proc.stdout.strip()
+        if not diff_txt:
+            proc_staged = subprocess.run(
+                ["git", "diff", "--cached"], capture_output=True, text=True
+            )
+            diff_txt = proc_staged.stdout.strip()
+        if not diff_txt:
+            print("Error: no changes found in git diff (working tree or staged).")
+            sys.exit(1)
+        chunks.append(("git diff", diff_txt))
+
+    for target in args.files:
+        if target == "-":
+            chunks.append(("stdin", sys.stdin.read()))
+        else:
+            if not os.path.isfile(target):
+                print(f"Error: file not found '{target}'.")
+                sys.exit(1)
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            numbered = "\n".join(
+                f"{idx:4d} | {line}" for idx, line in enumerate(content.splitlines(), 1)
+            )
+            chunks.append((target, numbered))
+
+    if not chunks:
+        print("Usage: llm-stack review <file...> | --diff | -")
+        sys.exit(1)
+
+    combined = "\n\n".join(f"=== FILE: {name} ===\n{txt}" for name, txt in chunks)
+    max_chars = 28000
+    if len(combined) > max_chars:
+        print(
+            f"[info] Large input ({len(combined)} chars), truncated to {max_chars} chars to fit context."
+        )
+        combined = combined[:max_chars] + "\n... [TRUNCATED]"
+    return combined, [name for name, _ in chunks]
+
+
+def cmd_review(args):
+    cfg = load_config()
+    rurl = router_url(cfg)
+    if not http_is_up(f"{rurl}/health"):
+        print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
+        sys.exit(1)
+
+    code_text, labels = _collect_review_input(args)
+    reviewers = _discover_reviewers(cfg, args.roles, deep=args.deep)
+    if not reviewers:
+        print("Error: no reachable machine available for review.")
+        sys.exit(1)
+
+    n = len(reviewers)
+    print(f"=== DYNAMIC REVIEW ({n} active node{'s' if n > 1 else ''}) ===")
+    print(f"Target(s): {', '.join(labels)}")
+
+    tasks = []
+    for idx, rev in enumerate(reviewers):
+        if n == 1:
+            lens_title, lens_desc = (
+                "Full audit",
+                "critical bugs, security, edge cases, architecture, and maintainability",
+            )
+        else:
+            lens_title, lens_desc = REVIEW_LENSES[idx % len(REVIEW_LENSES)]
+        extra = f"\nAdditional requested focus: {args.focus}" if args.focus else ""
+        sys_prompt = (
+            "You are a strict senior code reviewer. "
+            f"Primary focus: {lens_title} ({lens_desc}).{extra}\n"
+            "Be concise and actionable: cite exact line numbers, classify each finding as "
+            "[CRITICAL], [IMPORTANT], or [SUGGESTION], and avoid generic fluff."
+        )
+        tasks.append((rev, lens_title, sys_prompt))
+        print(f"  - {rev['node']:10s} | {rev['target']:16s} ({rev['model']}) -> {lens_title}")
+    print("\nRunning reviews in parallel...", flush=True)
+
+    def _run_one(rev, lens_title, sys_prompt):
+        t0 = time.time()
+        body, backend, model = http_post_json(
+            f"{rurl}/api/chat",
+            {
+                "model": rev["target"],
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": f"Review the following code:\n\n{code_text}"},
+                ],
+                "options": {"num_predict": args.max_tokens},
+                "stream": False,
+            },
+            timeout=600.0 if args.deep else 240.0,
+        )
+        wall = time.time() - t0
+        eval_c = body.get("eval_count", 0)
+        eval_ns = body.get("eval_duration", 0)
+        tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
+        content = body.get("message", {}).get("content", "").strip()
+        return {
+            "node": rev["node"],
+            "target": rev["target"],
+            "backend": backend,
+            "model": model,
+            "lens": lens_title,
+            "content": content,
+            "tokens": eval_c,
+            "tps": tps,
+            "wall": wall,
+        }
+
+    results = []
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        fut_map = {
+            pool.submit(_run_one, rev, lt, sp): (rev, lt)
+            for rev, lt, sp in tasks
+        }
+        for fut in as_completed(fut_map):
+            rev, lt = fut_map[fut]
+            try:
+                res = fut.result()
+                results.append(res)
+                print(
+                    f"  [OK] {res['node']:10s} ({res['target']}) | {res['lens']} | "
+                    f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
+
+    if not results:
+        print("No review completed successfully.")
+        sys.exit(1)
+
+    if len(results) == 1 or args.no_synth or args.raw:
+        for res in results:
+            print(f"\n================ {res['node'].upper()} : {res['lens']} ({res['model']}) ================")
+            print(res["content"])
+
+    if len(results) >= 2 and not args.no_synth:
+        fastest = max(results, key=lambda r: r["tps"])
+        synth_target = fastest["target"]
+        merged_inputs = "\n\n".join(
+            f"### Review from {r['node']} ({r['model']}) — Focus: {r['lens']}\n{r['content']}"
+            for r in results
+        )
+        print(
+            f"\n================ MULTI-NODE SYNTHESIS (via {fastest['node']} / {synth_target}) ================",
+            flush=True,
+        )
+        stream_chat(
+            cfg,
+            synth_target,
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a lead developer. Merge the independent code reviews below into one concise, "
+                        "deduplicated, severity-ranked summary: "
+                        "1) [CRITICAL], 2) [IMPORTANT], 3) [SUGGESTIONS]. "
+                        "Keep exact line numbers and highlight issues flagged by multiple reviewers."
+                    ),
+                },
+                {"role": "user", "content": merged_inputs},
+            ],
+        )
+
+
 def cmd_logs():
     files = sorted(glob.glob(os.path.join(LOG_DIR, "*.log")))
     if not files:
-        print("Aucun log.")
+        print("No log files found.")
         return
     for fpath in files:
         print(f"=== {os.path.basename(fpath)} ===")
@@ -720,76 +1027,89 @@ def cmd_logs():
             for line in lines[-20:]:
                 sys.stdout.write(line)
         except Exception as exc:
-            print(f"(erreur lecture: {exc})")
+            print(f"(read error: {exc})")
         print()
 
 
 def build_parser():
     p = argparse.ArgumentParser(
         prog="llm-stack",
-        description="Pilote une stack Ollama multi-machines avec routeur unifie (OpenAI + Ollama).",
+        description="Manage a multi-machine Ollama stack with a unified OpenAI + Ollama router.",
     )
     sub = p.add_subparsers(dest="cmd")
 
-    sub.add_parser("start", help="Demarre toutes les machines activees + routeur unifie")
-    sub.add_parser("stop", help="Arrete le routeur, tous les tunnels SSH et Ollama local")
-    sub.add_parser("restart", help="Redemarre toute la stack")
-    sub.add_parser("status", help="Affiche l'etat des machines, GPU/VRAM et roles")
-    sub.add_parser("logs", help="Affiche les derniers logs")
+    sub.add_parser("start", help="Start all enabled nodes and the unified router")
+    sub.add_parser("stop", help="Stop router, all managed SSH tunnels, and local Ollama")
+    sub.add_parser("restart", help="Restart the full stack")
+    sub.add_parser("status", help="Show node status, GPU/VRAM usage, and roles")
+    sub.add_parser("logs", help="Show recent log entries")
 
-    p_warm = sub.add_parser("warmup", help="Precharge des roles en memoire")
+    p_warm = sub.add_parser("warmup", help="Preload roles into memory")
     p_warm.add_argument("roles", nargs="*")
 
-    p_test = sub.add_parser("test", help="Benchmark chronometre via le routeur unifie")
+    p_test = sub.add_parser("test", help="Run timed tok/s benchmarks through the unified router")
     p_test.add_argument("roles", nargs="*")
 
-    p_ask = sub.add_parser("ask", help="Interroge directement un role ou node/modele")
+    p_ask = sub.add_parser("ask", help="Query a role or <node>/<model> directly")
     p_ask.add_argument("role")
     p_ask.add_argument("prompt", nargs="+")
 
-    p_del = sub.add_parser("delegate", help="Demo multi-agents (architect-14b -> code-fast)")
+    p_del = sub.add_parser("delegate", help="Multi-agent demo (architect-14b -> code-fast)")
     p_del.add_argument("task", nargs="+")
 
-    p_node = sub.add_parser("node", help="Ajouter, retirer, activer ou desactiver une machine")
+    p_rev = sub.add_parser(
+        "review",
+        help="Dynamic parallel code review across all online nodes + merged synthesis",
+    )
+    p_rev.add_argument("files", nargs="*", help="File(s) to review (or '-' for stdin)")
+    p_rev.add_argument("--diff", action="store_true", help="Review current git diff")
+    p_rev.add_argument("--roles", nargs="+", help="Force specific roles or <node>/<model> targets")
+    p_rev.add_argument("--deep", action="store_true", help="Prefer larger models (14B+) even if slower")
+    p_rev.add_argument("--max-tokens", type=int, default=700, help="Max output tokens per review (default: 700)")
+    p_rev.add_argument("--focus", default="", help="Extra review instructions or focus area")
+    p_rev.add_argument("--raw", action="store_true", help="Also print each node's raw review")
+    p_rev.add_argument("--no-synth", action="store_true", help="Skip merged synthesis")
+
+    p_node = sub.add_parser("node", help="Add, remove, enable, or disable machines")
     nsub = p_node.add_subparsers(dest="node_cmd")
 
-    nsub.add_parser("list", help="Liste toutes les machines configurees")
+    nsub.add_parser("list", help="List all configured machines")
 
-    p_nadd = nsub.add_parser("add", help="Ajoute une nouvelle machine (via SSH ou URL HTTP)")
-    p_nadd.add_argument("name", help="Nom court de la machine (ex: gpu2, mac, serveur)")
-    p_nadd.add_argument("--ssh", help="Alias ~/.ssh/config ou user@ip (cree un tunnel SSH)")
-    p_nadd.add_argument("--ssh-port", type=int, help="Port SSH si different de 22")
-    p_nadd.add_argument("--remote-port", type=int, default=11434, help="Port Ollama distant (defaut: 11434)")
-    p_nadd.add_argument("--local-port", type=int, help="Port local du tunnel (defaut: auto >= 11435)")
-    p_nadd.add_argument("--url", help="URL HTTP directe (ex: http://192.168.129.220:11434)")
-    p_nadd.add_argument("--desc", default="", help="Description lisible de la machine")
-    p_nadd.add_argument("--replace", action="store_true", help="Remplace si le nom existe deja")
-    p_nadd.add_argument("--connect", action="store_true", help="Ouvre le tunnel meme si le routeur est arrete")
+    p_nadd = nsub.add_parser("add", help="Add a new machine (via SSH tunnel or direct HTTP URL)")
+    p_nadd.add_argument("name", help="Short machine name (e.g. gpu2, mac, server)")
+    p_nadd.add_argument("--ssh", help="~/.ssh/config alias or user@host (creates an SSH tunnel)")
+    p_nadd.add_argument("--ssh-port", type=int, help="SSH port if different from 22")
+    p_nadd.add_argument("--remote-port", type=int, default=11434, help="Remote Ollama port (default: 11434)")
+    p_nadd.add_argument("--local-port", type=int, help="Local tunnel port (default: auto >= 11435)")
+    p_nadd.add_argument("--url", help="Direct HTTP URL (e.g. http://192.168.1.50:11434)")
+    p_nadd.add_argument("--desc", default="", help="Human-readable machine description")
+    p_nadd.add_argument("--replace", action="store_true", help="Overwrite if the node already exists")
+    p_nadd.add_argument("--connect", action="store_true", help="Open tunnel even if router is stopped")
 
-    p_nrm = nsub.add_parser("remove", help="Retire une machine et ferme son tunnel")
-    p_nrm.add_argument("name", help="Nom de la machine a retirer")
-    p_nrm.add_argument("--keep-roles", action="store_true", help="Conserver les roles qui pointaient dessus")
-    p_nrm.add_argument("--force", action="store_true", help="Autoriser la suppression de 'local'")
+    p_nrm = nsub.add_parser("remove", help="Remove a machine and close its tunnel")
+    p_nrm.add_argument("name", help="Name of the machine to remove")
+    p_nrm.add_argument("--keep-roles", action="store_true", help="Keep roles pointing to this machine")
+    p_nrm.add_argument("--force", action="store_true", help="Allow removing 'local'")
 
-    p_nen = nsub.add_parser("enable", help="Reactive une machine desactivee")
+    p_nen = nsub.add_parser("enable", help="Re-enable a disabled machine")
     p_nen.add_argument("name")
 
-    p_ndis = nsub.add_parser("disable", help="Desactive temporairement une machine (sans la supprimer)")
+    p_ndis = nsub.add_parser("disable", help="Temporarily disable a machine (keeps config)")
     p_ndis.add_argument("name")
 
-    p_role = sub.add_parser("role", help="Gerer les alias de roles (ex: code-fast, architect-14b)")
+    p_role = sub.add_parser("role", help="Manage role aliases (e.g. code-fast, architect-14b)")
     rsub = p_role.add_subparsers(dest="role_cmd")
 
-    rsub.add_parser("list", help="Liste tous les roles")
+    rsub.add_parser("list", help="List all roles")
 
-    p_radd = rsub.add_parser("add", help="Ajoute ou met a jour un role")
-    p_radd.add_argument("role", help="Nom du role (ex: chat-mac, big-32b)")
-    p_radd.add_argument("node", help="Nom de la machine cible (ex: local, lou, gpu2)")
-    p_radd.add_argument("model", help="Nom exact du modele Ollama sur cette machine")
-    p_radd.add_argument("--ctx", type=int, default=8192, help="Contexte par defaut num_ctx (defaut: 8192)")
-    p_radd.add_argument("--desc", default="", help="Description du role")
+    p_radd = rsub.add_parser("add", help="Add or update a role")
+    p_radd.add_argument("role", help="Role name (e.g. chat-mac, big-32b)")
+    p_radd.add_argument("node", help="Target machine name (e.g. local, lou, gpu2)")
+    p_radd.add_argument("model", help="Exact Ollama model name on that machine")
+    p_radd.add_argument("--ctx", type=int, default=8192, help="Default num_ctx context length (default: 8192)")
+    p_radd.add_argument("--desc", default="", help="Role description")
 
-    p_rrm = rsub.add_parser("remove", help="Supprime un role")
+    p_rrm = rsub.add_parser("remove", help="Remove a role")
     p_rrm.add_argument("role")
 
     return p
@@ -819,6 +1139,8 @@ def main():
         cmd_ask(args.role, args.prompt)
     elif args.cmd == "delegate":
         cmd_delegate(args.task)
+    elif args.cmd == "review":
+        cmd_review(args)
     elif args.cmd == "node":
         if args.node_cmd == "list":
             cmd_node_list()
