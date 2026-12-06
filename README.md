@@ -20,7 +20,7 @@ ln -sf "$(pwd)/llm-stack" ~/.local/bin/llm-stack
 cp config.example.json config.json   # edit manually, or use `llm-stack node add`
 ```
 
-> **Note:** `config.json`, `run/`, and `logs/` are listed in `.gitignore` so personal hostnames, IPs, and runtime state are never committed.
+> **Note:** `config.json`, `run/`, and `logs/` are listed in `.gitignore` to ensure that personal hostnames, IP addresses, runtime states, and configuration files are never committed to the repository.
 
 ## Usage
 

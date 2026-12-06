@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """
-Unified dynamic multi-machine OpenAI + Ollama HTTP router.
-Zero external dependencies (Python 3 standard library only).
-Hot-reloads config.json on every request.
+Unified multi-machine OpenAI + Ollama HTTP router
 """
 
 import http.client
@@ -20,8 +18,12 @@ EXAMPLE_CONFIG_PATH = os.path.join(STACK_DIR, "config.example.json")
 
 def load_config():
     path = CONFIG_PATH if os.path.exists(CONFIG_PATH) else EXAMPLE_CONFIG_PATH
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, PermissionError) as e:
+        print(f"Error loading configuration: {e}", file=sys.stderr)
+        return {}
 
 
 def is_enabled(binfo):
@@ -43,9 +45,10 @@ def backend_get_json(url, path, timeout=3.0):
         resp = conn.getresponse()
         raw = resp.read()
         if resp.status == 200:
-            return json.loads(raw.decode("utf-8", errors="replace"))
+            return json.loads(raw.decode("utf-8", errors="strict"))
         return None
-    except Exception:
+    except Exception as e:
+        print(f"Error fetching JSON from {url}: {e}", file=sys.stderr)
         return None
     finally:
         conn.close()
@@ -121,8 +124,12 @@ class RouterHandler(BaseHTTPRequestHandler):
             for bname, binfo in backends.items():
                 enabled = is_enabled(binfo)
                 if enabled:
-                    tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
-                    ps = backend_get_json(binfo["url"], "/api/ps", timeout=2.5)
+                    try:
+                        tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
+                        ps = backend_get_json(binfo["url"], "/api/ps", timeout=2.5)
+                    except Exception as e:
+                        tags, ps = None, None
+                        print(f"Error checking backend {bname}: {e}", file=sys.stderr)
                 else:
                     tags, ps = None, None
                 backends_status[bname] = {
@@ -161,7 +168,11 @@ class RouterHandler(BaseHTTPRequestHandler):
             for bname, binfo in backends.items():
                 if not is_enabled(binfo):
                     continue
-                tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
+                try:
+                    tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
+                except Exception as e:
+                    tags = None
+                    print(f"Error checking backend {bname}: {e}", file=sys.stderr)
                 if tags:
                     for m in tags.get("models", []):
                         items.append(
@@ -193,7 +204,11 @@ class RouterHandler(BaseHTTPRequestHandler):
             for bname, binfo in backends.items():
                 if not is_enabled(binfo):
                     continue
-                tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
+                try:
+                    tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
+                except Exception as e:
+                    tags = None
+                    print(f"Error checking backend {bname}: {e}", file=sys.stderr)
                 if tags:
                     for m in tags.get("models", []):
                         entry = dict(m)
@@ -208,7 +223,11 @@ class RouterHandler(BaseHTTPRequestHandler):
             for bname, binfo in backends.items():
                 if not is_enabled(binfo):
                     continue
-                ps = backend_get_json(binfo["url"], "/api/ps", timeout=2.5)
+                try:
+                    ps = backend_get_json(binfo["url"], "/api/ps", timeout=2.5)
+                except Exception as e:
+                    ps = None
+                    print(f"Error checking backend {bname}: {e}", file=sys.stderr)
                 if ps:
                     for m in ps.get("models", []):
                         entry = dict(m)
@@ -221,7 +240,11 @@ class RouterHandler(BaseHTTPRequestHandler):
         if path == "/api/version":
             for binfo in backends.values():
                 if is_enabled(binfo):
-                    v = backend_get_json(binfo["url"], "/api/version", timeout=2.0)
+                    try:
+                        v = backend_get_json(binfo["url"], "/api/version", timeout=2.0)
+                    except Exception as e:
+                        v = None
+                        print(f"Error checking backend {binfo['url']}: {e}", file=sys.stderr)
                     if v:
                         self._send_json(200, v)
                         return
@@ -271,7 +294,10 @@ class RouterHandler(BaseHTTPRequestHandler):
                 "Content-Length": str(len(forwarded_bytes)),
             }
             if "Authorization" in self.headers:
-                headers["Authorization"] = self.headers["Authorization"]
+                try:
+                    headers["Authorization"] = self.headers["Authorization"]
+                except Exception as e:
+                    print(f"Error validating Authorization header: {e}", file=sys.stderr)
 
             conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
             resp = conn.getresponse()

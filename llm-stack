@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Bash wrapper script for llm-stack
 set -euo pipefail
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"

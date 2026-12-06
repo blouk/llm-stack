@@ -1,8 +1,9 @@
-# Runtime state & logs
+# Runtime state and logs
 run/
 logs/
 
 # Personal machine configuration (copy from config.example.json)
+# This ensures that personal hostnames, IP addresses, runtime states, and configuration files are never committed to the repository.
 config.json
 
 # Python bytecode

@@ -1205,7 +1205,7 @@ def cmd_review(args):
 # --- SAFE SEARCH/REPLACE FIX WORKFLOW ---
 
 SEARCH_REPLACE_RE = re.compile(
-    r"<{4,}[ \t]*(?:SEARCH|ORIGINAL)[ \t]*\r?\n(.*?)\r?\n={4,}[ \t]*\r?\n(.*?)\r?\n>{4,}[ \t]*(?:REPLACE|UPDATED)",
+    r"<{4,}[ \t]*(?:SEARCH|ORIGINAL)[ \t]*\r?\n(.*?)\r?\n={4,}[ \t]*\r?\n(.*?)(?:\r?\n)?>{4,}[ \t]*(?:REPLACE|UPDATED)",
     re.DOTALL | re.IGNORECASE,
 )
 
