@@ -1205,13 +1205,31 @@ def cmd_review(args):
 # --- SAFE SEARCH/REPLACE FIX WORKFLOW ---
 
 SEARCH_REPLACE_RE = re.compile(
-    r"<<<<<<<[ \t]*SEARCH[ \t]*\r?\n(.*?)\r?\n=======[ \t]*\r?\n(.*?)\r?\n>>>>>>>[ \t]*REPLACE",
-    re.DOTALL,
+    r"<{4,}[ \t]*(?:SEARCH|ORIGINAL)[ \t]*\r?\n(.*?)\r?\n={4,}[ \t]*\r?\n(.*?)\r?\n>{4,}[ \t]*(?:REPLACE|UPDATED)",
+    re.DOTALL | re.IGNORECASE,
 )
+
+FENCED_CODE_RE = re.compile(r"```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 
 
 def _parse_search_replace_blocks(text):
     return [(m.group(1), m.group(2)) for m in SEARCH_REPLACE_RE.finditer(text)]
+
+
+def _extract_full_file_fallback(raw_reply, original):
+    """If the model returned a full rewritten file in a fenced code block, safely extract it."""
+    matches = [m.group(1) for m in FENCED_CODE_RE.finditer(raw_reply)]
+    if not matches:
+        return None
+    candidate = max(matches, key=len)
+    orig_lines = len(original.splitlines())
+    cand_lines = len(candidate.splitlines())
+    # Guard against replacing a whole file with a tiny snippet
+    if orig_lines >= 20 and cand_lines < int(orig_lines * 0.6):
+        return None
+    if original.endswith("\n") and not candidate.endswith("\n"):
+        candidate += "\n"
+    return candidate
 
 
 def _match_and_replace_lines(original, search, replace):
@@ -1638,18 +1656,24 @@ def cmd_fix(args):
             continue
 
         blocks = _parse_search_replace_blocks(raw_reply)
-        if not blocks:
-            print("  [warn] Model returned no valid SEARCH/REPLACE blocks.")
-            if args.raw:
-                print(raw_reply)
-            continue
-
-        updated, applied, skipped = _apply_search_replace_blocks(original, blocks)
-        if applied == 0 or updated == original:
-            print(f"  No edits could be applied ({skipped} block(s) did not match).")
-            if args.raw:
-                print(raw_reply)
-            continue
+        if blocks:
+            updated, applied, skipped = _apply_search_replace_blocks(original, blocks)
+            if applied == 0 or updated == original:
+                print(f"  No edits could be applied ({skipped} block(s) did not match).")
+                if args.raw:
+                    print(raw_reply)
+                continue
+        else:
+            fallback = _extract_full_file_fallback(raw_reply, original)
+            if fallback is not None and fallback != original:
+                print("  [info] Model returned a full rewritten file; computing unified diff...")
+                updated = fallback
+                applied = 1
+            else:
+                print("  [warn] Model returned no valid SEARCH/REPLACE blocks or full file.")
+                if args.raw:
+                    print(raw_reply)
+                continue
 
         syntax_ok, syntax_msg = _check_syntax(fpath, updated)
         if syntax_msg:
