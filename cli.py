@@ -846,6 +846,96 @@ def _discover_reviewers(cfg, explicit_roles=None, deep=False):
     return reviewers
 
 
+REVIEW_IGNORE_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    "env",
+    "dist",
+    "build",
+    "target",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    "run",
+    "logs",
+}
+
+REVIEW_BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svg",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+    ".pyc", ".pyo", ".so", ".dll", ".dylib", ".exe", ".bin", ".o", ".a",
+    ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".wav", ".avi",
+    ".sqlite", ".db", ".gguf", ".safetensors", ".pt", ".pth",
+}
+
+
+def _is_binary_file(path):
+    _, ext = os.path.splitext(path.lower())
+    if ext in REVIEW_BINARY_EXTS:
+        return True
+    try:
+        with open(path, "rb") as f:
+            sample = f.read(4096)
+        return b"\x00" in sample
+    except OSError:
+        return True
+
+
+def _iter_directory_files(dirpath, exts=None):
+    norm_exts = None
+    if exts:
+        norm_exts = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in exts}
+
+    abs_dir = os.path.abspath(dirpath)
+    rel_paths = None
+
+    # Prefer git ls-files inside a git repository to automatically respect .gitignore
+    probe = subprocess.run(
+        ["git", "-C", abs_dir, "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode == 0 and probe.stdout.strip() == "true":
+        ls_proc = subprocess.run(
+            ["git", "-C", abs_dir, "ls-files", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+        )
+        if ls_proc.returncode == 0:
+            rel_paths = [p for p in ls_proc.stdout.splitlines() if p.strip()]
+
+    if rel_paths is None:
+        rel_paths = []
+        for root, dirs, files in os.walk(abs_dir):
+            dirs[:] = sorted(
+                d for d in dirs if d not in REVIEW_IGNORE_DIRS and not d.startswith(".")
+            )
+            for fname in sorted(files):
+                full = os.path.join(root, fname)
+                rel_paths.append(os.path.relpath(full, abs_dir))
+
+    results = []
+    for rel in sorted(set(rel_paths)):
+        full = os.path.join(abs_dir, rel)
+        if not os.path.isfile(full):
+            continue
+        if norm_exts is not None:
+            _, ext = os.path.splitext(rel.lower())
+            if ext not in norm_exts:
+                continue
+        if _is_binary_file(full):
+            continue
+        results.append((rel, full))
+    return results
+
+
 def _collect_review_input(args):
     chunks = []
     if args.diff:
@@ -861,42 +951,95 @@ def _collect_review_input(args):
             sys.exit(1)
         chunks.append(("git diff", diff_txt))
 
+    seen_paths = set()
     for target in args.files:
         if target == "-":
             chunks.append(("stdin", sys.stdin.read()))
-        else:
-            if not os.path.isfile(target):
-                print(f"Error: file not found '{target}'.")
-                sys.exit(1)
-            with open(target, "r", encoding="utf-8", errors="replace") as f:
+        elif os.path.isdir(target):
+            dir_files = _iter_directory_files(target, exts=args.ext)
+            if not dir_files:
+                print(f"[skip] No reviewable text files found in directory '{target}'.")
+                continue
+            for rel, full in dir_files:
+                if full in seen_paths:
+                    continue
+                seen_paths.add(full)
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+                numbered = "\n".join(
+                    f"{idx:4d} | {line}" for idx, line in enumerate(content.splitlines(), 1)
+                )
+                label = rel if target in (".", "./") else os.path.join(target.rstrip("/"), rel)
+                chunks.append((label, numbered))
+        elif os.path.isfile(target):
+            full = os.path.abspath(target)
+            if full in seen_paths:
+                continue
+            seen_paths.add(full)
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
             numbered = "\n".join(
                 f"{idx:4d} | {line}" for idx, line in enumerate(content.splitlines(), 1)
             )
             chunks.append((target, numbered))
+        else:
+            print(f"Error: path not found '{target}'.")
+            sys.exit(1)
 
     if not chunks:
-        print("Usage: llm-stack review <file...> | --diff | -")
+        print("Usage: llm-stack review <file_or_dir...> | --diff | -")
         sys.exit(1)
 
-    combined = "\n\n".join(f"=== FILE: {name} ===\n{txt}" for name, txt in chunks)
-    max_chars = 28000
-    if len(combined) > max_chars:
+    if args.list_files:
+        total_chars = 0
+        print(f"Matched {len(chunks)} target(s):")
+        for name, txt in chunks:
+            total_chars += len(txt)
+            print(f"  - {name} ({len(txt)} chars)")
+        print(f"Total: {total_chars} chars (budget: {args.max_chars} chars)")
+        sys.exit(0)
+
+    max_chars = args.max_chars
+    included_parts = []
+    included_labels = []
+    skipped_labels = []
+    used = 0
+
+    for name, txt in chunks:
+        block = f"=== FILE: {name} ===\n{txt}"
+        if used + len(block) <= max_chars:
+            included_parts.append(block)
+            included_labels.append(name)
+            used += len(block) + 2
+        elif not included_parts:
+            # Always include at least the first file, truncated to max_chars
+            included_parts.append(block[:max_chars] + "\n... [TRUNCATED]")
+            included_labels.append(name)
+            used = max_chars
+            print(
+                f"[info] Large input ({len(block)} chars), truncated to {max_chars} chars to fit context."
+            )
+        else:
+            skipped_labels.append(name)
+
+    if skipped_labels:
         print(
-            f"[info] Large input ({len(combined)} chars), truncated to {max_chars} chars to fit context."
+            f"[info] Context budget ({max_chars} chars) reached: skipped {len(skipped_labels)} file(s): "
+            f"{', '.join(skipped_labels[:8])}{'...' if len(skipped_labels) > 8 else ''}"
         )
-        combined = combined[:max_chars] + "\n... [TRUNCATED]"
-    return combined, [name for name, _ in chunks]
+        print("       Use --ext (e.g. --ext py) or --max-chars to adjust.")
+
+    return "\n\n".join(included_parts), included_labels
 
 
 def cmd_review(args):
+    code_text, labels = _collect_review_input(args)
     cfg = load_config()
     rurl = router_url(cfg)
     if not http_is_up(f"{rurl}/health"):
         print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
         sys.exit(1)
 
-    code_text, labels = _collect_review_input(args)
     reviewers = _discover_reviewers(cfg, args.roles, deep=args.deep)
     if not reviewers:
         print("Error: no reachable machine available for review.")
@@ -1061,8 +1204,11 @@ def build_parser():
         "review",
         help="Dynamic parallel code review across all online nodes + merged synthesis",
     )
-    p_rev.add_argument("files", nargs="*", help="File(s) to review (or '-' for stdin)")
+    p_rev.add_argument("files", nargs="*", help="File(s) or directory(ies) to review (or '-' for stdin)")
     p_rev.add_argument("--diff", action="store_true", help="Review current git diff")
+    p_rev.add_argument("--ext", nargs="+", help="Filter directory files by extension (e.g. --ext py sh)")
+    p_rev.add_argument("--max-chars", type=int, default=28000, help="Max total input characters (default: 28000)")
+    p_rev.add_argument("--list-files", action="store_true", help="Preview matched files and exit without calling models")
     p_rev.add_argument("--roles", nargs="+", help="Force specific roles or <node>/<model> targets")
     p_rev.add_argument("--deep", action="store_true", help="Prefer larger models (14B+) even if slower")
     p_rev.add_argument("--max-tokens", type=int, default=700, help="Max output tokens per review (default: 700)")

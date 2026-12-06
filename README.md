@@ -68,6 +68,8 @@ llm-stack ask code-fast "Write a bash incremental backup script"
 
 # Dynamic parallel review across all currently online machines + merged synthesis
 llm-stack review router.py
+llm-stack review . --ext py                      # review a whole folder (respects .gitignore)
+llm-stack review ~/git/llm-stack --list-files    # preview files matched in a folder
 llm-stack review router.py --deep                # prefer larger models (14B+)
 llm-stack review --diff --focus "concurrency and error handling"
 llm-stack review router.py --raw                 # also print each machine's raw review
