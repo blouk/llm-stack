@@ -3,8 +3,9 @@
 Unified CLI for llm-stack:
 - Lifecycle management: start | stop | restart | status | logs
 - Dynamic machine management: node list|add|remove|enable|disable
-- Dynamic role management: role list|add|remove
-- Usage & workflows: warmup | test | ask | delegate | review
+- Dynamic role & pool management: role list|add|remove, pool list|add|remove
+- Client integrations: opencode init|sync|status|wrapper
+- Usage & workflows: warmup | test | ask | delegate | review | fix
 """
 
 import argparse
@@ -37,6 +38,7 @@ OLLAMA_BIN = (
 )
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover")
 
 
 def ensure_dirs():
@@ -161,8 +163,11 @@ def find_free_local_port(cfg, start_port=11435):
     while port < 65000:
         if port not in used:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(("127.0.0.1", port)) != 0:
+                try:
+                    s.bind(("127.0.0.1", port))
                     return port
+                except OSError:
+                    pass
         port += 1
     raise RuntimeError("No free local port found")
 
@@ -376,6 +381,16 @@ def cmd_status():
         ctx = rinfo.get("options", {}).get("num_ctx", "-")
         print(f"  {rname:15s} -> {bname:10s} : {rinfo['model']} (ctx={ctx}){flag}")
 
+    pools = cfg.get("pools", {})
+    if pools:
+        print(f"\n--- Load-balanced pools on {rurl} ---")
+        for pname, pinfo in pools.items():
+            strategy = pinfo.get("strategy", "least-busy")
+            targets = pinfo.get("targets", [])
+            active = _count_enabled_pool_targets(cfg, pinfo)
+            flag = "" if active > 0 else " [NO ENABLED TARGETS]"
+            print(f"  {pname:15s} [{strategy:11s}] -> {', '.join(targets)} ({active}/{len(targets)} enabled){flag}")
+
 
 # --- NODE MANAGEMENT ---
 
@@ -559,6 +574,429 @@ def cmd_role_remove(args):
     del roles[rname]
     save_config(cfg)
     print(f"Role '{rname}' removed.")
+
+
+# --- POOL MANAGEMENT ---
+
+def _resolve_target_meta(cfg, target):
+    """Return (backend_name, model_name, num_ctx, enabled) for a role or <node>/<model>."""
+    backends = cfg.get("backends", {})
+    roles = cfg.get("roles", {})
+    if target in roles:
+        rinfo = roles[target]
+        bname = rinfo["backend"]
+        binfo = backends.get(bname)
+        enabled = bool(binfo and is_enabled(binfo))
+        ctx = int(rinfo.get("options", {}).get("num_ctx", 8192))
+        return bname, rinfo["model"], ctx, enabled
+    if "/" in target:
+        bname, model = target.split("/", 1)
+        binfo = backends.get(bname)
+        enabled = bool(binfo and is_enabled(binfo))
+        return bname, model, 8192, enabled
+    default_b = cfg.get("default_backend", "local")
+    binfo = backends.get(default_b)
+    enabled = bool(binfo and is_enabled(binfo))
+    return default_b, target, 8192, enabled
+
+
+def _count_enabled_pool_targets(cfg, pinfo):
+    count = 0
+    for target in pinfo.get("targets", []):
+        _, _, _, enabled = _resolve_target_meta(cfg, target)
+        if enabled:
+            count += 1
+    return count
+
+
+def cmd_pool_list():
+    cfg = load_config()
+    pools = cfg.get("pools", {})
+    if not pools:
+        print("No pools configured. Add one with: llm-stack pool add auto-code code-fast lou-7b")
+        return
+    print(f"{'POOL':16s} {'STRATEGY':12s} {'ACTIVE':8s} {'TARGETS'}")
+    print("-" * 85)
+    for pname, pinfo in pools.items():
+        strategy = pinfo.get("strategy", "least-busy")
+        targets = pinfo.get("targets", [])
+        active = _count_enabled_pool_targets(cfg, pinfo)
+        print(f"{pname:16s} {strategy:12s} {f'{active}/{len(targets)}':8s} {', '.join(targets)}")
+
+
+def cmd_pool_add(args):
+    cfg = load_config()
+    pname = args.pool.lower()
+    if not NAME_RE.match(pname):
+        print(f"Error: invalid pool name '{pname}' (allowed: a-z, 0-9, -, _).")
+        sys.exit(1)
+    if pname in cfg.get("roles", {}):
+        print(f"Error: '{pname}' already exists as a role. Choose a distinct pool name.")
+        sys.exit(1)
+    if args.strategy not in VALID_POOL_STRATEGIES:
+        print(f"Error: invalid strategy '{args.strategy}'. Choose from: {', '.join(VALID_POOL_STRATEGIES)}")
+        sys.exit(1)
+    if not args.targets:
+        print("Error: specify at least one target role or <node>/<model>.")
+        sys.exit(1)
+
+    roles = cfg.get("roles", {})
+    backends = cfg.get("backends", {})
+    for t in args.targets:
+        if t in roles:
+            continue
+        if "/" in t:
+            bname = t.split("/", 1)[0]
+            if bname not in backends:
+                print(f"Error: target '{t}' references unknown node '{bname}'.")
+                sys.exit(1)
+        else:
+            print(f"Error: unknown target role '{t}'. Use an existing role or <node>/<model>.")
+            sys.exit(1)
+
+    entry = {
+        "strategy": args.strategy,
+        "targets": list(args.targets),
+        "description": args.desc or f"{args.strategy} pool across {', '.join(args.targets)}",
+    }
+    cfg.setdefault("pools", {})[pname] = entry
+    save_config(cfg)
+    print(f"Pool '{pname}' [{args.strategy}] configured -> {', '.join(args.targets)} (active immediately)")
+
+
+def cmd_pool_remove(args):
+    cfg = load_config()
+    pname = args.pool.lower()
+    pools = cfg.get("pools", {})
+    if pname not in pools:
+        print(f"Error: pool '{pname}' not found.")
+        sys.exit(1)
+    del pools[pname]
+    save_config(cfg)
+    print(f"Pool '{pname}' removed.")
+
+
+# --- OPENCODE INTEGRATION ---
+
+def _default_opencode_dir(custom_dir=None):
+    if custom_dir:
+        return os.path.abspath(os.path.expanduser(custom_dir))
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = os.path.expanduser(xdg) if xdg else os.path.expanduser("~/.config")
+    return os.path.join(base, "opencode")
+
+
+def _build_opencode_models(cfg):
+    """Build OpenCode provider model definitions for enabled pools and roles."""
+    models = {}
+    pools = cfg.get("pools", {})
+    roles = cfg.get("roles", {})
+    backends = cfg.get("backends", {})
+
+    for pname, pinfo in pools.items():
+        targets = pinfo.get("targets", [])
+        ctxs = []
+        active = 0
+        for t in targets:
+            _, _, ctx, enabled = _resolve_target_meta(cfg, t)
+            if enabled:
+                active += 1
+                ctxs.append(ctx)
+        if active == 0:
+            continue
+        min_ctx = min(ctxs) if ctxs else 8192
+        strategy = pinfo.get("strategy", "least-busy")
+        models[pname] = {
+            "name": f"[pool:{strategy}] {', '.join(targets)}",
+            "limit": {
+                "context": min_ctx,
+                "output": min(4096, max(1024, min_ctx // 2)),
+            },
+        }
+
+    for rname, rinfo in roles.items():
+        bname = rinfo["backend"]
+        binfo = backends.get(bname)
+        if not (binfo and is_enabled(binfo)):
+            continue
+        ctx = int(rinfo.get("options", {}).get("num_ctx", 8192))
+        models[rname] = {
+            "name": f"[{bname}] {rinfo['model']}",
+            "limit": {
+                "context": ctx,
+                "output": min(4096, max(1024, ctx // 2)),
+            },
+        }
+
+    return models
+
+
+def _pick_first_available(candidates, available):
+    for c in candidates:
+        if c in available:
+            return c
+    return next(iter(available.keys()), None)
+
+
+def _render_opencode_agents(primary_plan, primary_code):
+    return {
+        "llm-architect.md": (
+            "---\n"
+            "description: Architecture, planning, and deep technical analysis offloaded via llm-stack\n"
+            "mode: subagent\n"
+            f"model: llm-stack/{primary_plan}\n"
+            "permission:\n"
+            "  edit: deny\n"
+            "---\n"
+            "You are a concise software architect running via llm-stack.\n"
+            "Analyze the codebase, identify edge cases and risks, and produce clear, actionable implementation plans.\n"
+            "Do not edit files directly; return concrete file paths, line references, and step-by-step recommendations.\n"
+        ),
+        "llm-coder.md": (
+            "---\n"
+            "description: Parallel coding worker load-balanced across active llm-stack GPUs\n"
+            "mode: subagent\n"
+            f"model: llm-stack/{primary_code}\n"
+            "---\n"
+            "You are a focused implementation worker running on llm-stack's load-balanced coding pool.\n"
+            "Implement scoped edits cleanly, verify syntax or tests when possible, and keep responses concise.\n"
+        ),
+        "llm-reviewer.md": (
+            "---\n"
+            "description: Code reviewer running on secondary GPU with automatic fallback via llm-stack\n"
+            "mode: subagent\n"
+            f"model: llm-stack/{primary_plan}\n"
+            "permission:\n"
+            "  edit: deny\n"
+            "---\n"
+            "You are a strict code reviewer running via llm-stack.\n"
+            "Inspect changes for bugs, security issues, concurrency hazards, and missing edge cases.\n"
+            "Report findings ordered by severity with file paths and line numbers. Do not edit files.\n"
+        ),
+    }
+
+
+def _render_opencode_skill(cfg):
+    rurl = router_url(cfg)
+    pools = cfg.get("pools", {})
+    roles = cfg.get("roles", {})
+
+    pool_lines = []
+    for pname, pinfo in pools.items():
+        targets = ", ".join(pinfo.get("targets", []))
+        strategy = pinfo.get("strategy", "least-busy")
+        pool_lines.append(f"- `{pname}` (`{strategy}` -> {targets}): {pinfo.get('description', '')}")
+
+    role_lines = []
+    for rname, rinfo in roles.items():
+        role_lines.append(f"- `{rname}` (`{rinfo['backend']}:{rinfo['model']}`): {rinfo.get('description', '')}")
+
+    pools_section = "\n".join(pool_lines) if pool_lines else "- (none configured)"
+    roles_section = "\n".join(role_lines) if role_lines else "- (none configured)"
+
+    return (
+        "---\n"
+        "name: llm-stack\n"
+        "description: Offload parallel multi-GPU code reviews, secondary analysis, and heavy local inference to llm-stack across all active machines.\n"
+        "compatibility: opencode\n"
+        "---\n\n"
+        "# llm-stack Multi-GPU Offloading\n\n"
+        f"`llm-stack` runs a unified OpenAI + Ollama router at `{rurl}` orchestrating multiple local and remote GPUs.\n\n"
+        "## When to use this skill\n"
+        "- The user asks for a multi-model or parallel code review (`llm-stack review`).\n"
+        "- You want a second opinion or heavy analysis offloaded to a secondary GPU without competing with the active model.\n"
+        "- You need to verify which machines, models, or load-balanced pools are currently online.\n\n"
+        "## Available pools (auto load-balanced with failover)\n"
+        f"{pools_section}\n\n"
+        "## Available roles\n"
+        f"{roles_section}\n\n"
+        "## Commands\n"
+        "```bash\n"
+        "# Check router health, active GPUs, loaded models, and pools\n"
+        "llm-stack status\n\n"
+        "# Start stack if router is not running\n"
+        "llm-stack start\n\n"
+        "# Parallel multi-machine code review with severity-ranked synthesis\n"
+        "llm-stack review <file-or-dir>\n"
+        "llm-stack review --diff --focus \"bugs and concurrency\"\n\n"
+        "# Offload a focused prompt to a pool or specific role\n"
+        "llm-stack ask auto-architect \"Review this design for edge cases: ...\"\n"
+        "llm-stack ask auto-code \"Write unit tests for ...\"\n"
+        "```\n\n"
+        "## Guidelines\n"
+        "- Prefer `llm-stack review --diff` before finalizing non-trivial changes.\n"
+        "- Prefer pools (`auto-agent`, `auto-code`, `auto-fast`, `auto-architect`) over pinned remote roles so requests automatically fail over to `local` if a remote GPU is offline.\n"
+        "- For OpenCode subagents configured with `llm-stack`, you can also delegate directly to `@llm-architect`, `@llm-coder`, or `@llm-reviewer`.\n"
+    )
+
+
+def cmd_opencode_init(args):
+    cfg = load_config()
+    oc_dir = _default_opencode_dir(args.config_dir)
+    oc_cfg_path = os.path.join(oc_dir, "opencode.json")
+    agents_dir = os.path.join(oc_dir, "agents")
+    skill_path = os.path.join(oc_dir, "skills", "llm-stack", "SKILL.md")
+
+    models = _build_opencode_models(cfg)
+    if not models:
+        print("Error: no enabled roles or pools found in llm-stack config.")
+        sys.exit(1)
+
+    primary_model = args.model or _pick_first_available(
+        ("auto-agent", "chat-general", "auto-code", "code-fast"), models
+    )
+    small_model = args.small_model or _pick_first_available(
+        ("auto-fast", "lou-fast", "auto-agent", "chat-general"), models
+    )
+    plan_model = args.plan_model or _pick_first_available(
+        ("auto-architect", "architect-14b", "reasoner-8b", primary_model), models
+    )
+    coder_model = _pick_first_available(
+        ("auto-code", "code-fast", "lou-7b", primary_model), models
+    )
+
+    for label, choice in (("model", primary_model), ("small-model", small_model), ("plan-model", plan_model)):
+        if choice not in models:
+            print(f"Error: --{label} '{choice}' is not an enabled pool or role. Available: {', '.join(models.keys())}")
+            sys.exit(1)
+
+    existing = {}
+    if os.path.exists(oc_cfg_path):
+        try:
+            with open(oc_cfg_path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            if not isinstance(existing, dict):
+                print(f"Error: {oc_cfg_path} does not contain a JSON object.")
+                sys.exit(1)
+        except json.JSONDecodeError as exc:
+            print(f"Error: could not parse existing {oc_cfg_path}: {exc}")
+            print("Fix JSON syntax (or remove JSONC comments) before syncing.")
+            sys.exit(1)
+
+    oc_cfg = dict(existing)
+    oc_cfg.setdefault("$schema", "https://opencode.ai/config.json")
+
+    providers = dict(oc_cfg.get("provider", {})) if isinstance(oc_cfg.get("provider"), dict) else {}
+    providers["llm-stack"] = {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "llm-stack (multi-GPU router)",
+        "options": {
+            "baseURL": f"{router_url(cfg)}/v1",
+            "apiKey": "local",
+        },
+        "models": models,
+    }
+    oc_cfg["provider"] = providers
+
+    if not args.keep_default_model:
+        oc_cfg["model"] = f"llm-stack/{primary_model}"
+        oc_cfg["small_model"] = f"llm-stack/{small_model}"
+        agents_cfg = dict(oc_cfg.get("agent", {})) if isinstance(oc_cfg.get("agent"), dict) else {}
+        plan_cfg = dict(agents_cfg.get("plan", {})) if isinstance(agents_cfg.get("plan"), dict) else {}
+        plan_cfg["model"] = f"llm-stack/{plan_model}"
+        agents_cfg["plan"] = plan_cfg
+        oc_cfg["agent"] = agents_cfg
+
+    agent_files = _render_opencode_agents(plan_model, coder_model)
+    skill_content = _render_opencode_skill(cfg)
+
+    if args.dry_run:
+        print(f"[dry-run] Target OpenCode directory: {oc_dir}")
+        print(f"[dry-run] Would write {oc_cfg_path}:")
+        print(json.dumps(oc_cfg, indent=2, ensure_ascii=False))
+        if not args.no_agents:
+            print(f"[dry-run] Would write agents in {agents_dir}: {', '.join(sorted(agent_files.keys()))}")
+        if not args.no_skill:
+            print(f"[dry-run] Would write skill: {skill_path}")
+        return
+
+    os.makedirs(oc_dir, exist_ok=True)
+    if os.path.exists(oc_cfg_path):
+        backup_path = oc_cfg_path + ".bak"
+        shutil.copyfile(oc_cfg_path, backup_path)
+        print(f"[opencode] Backed up existing config to {backup_path}")
+
+    tmp_path = oc_cfg_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(oc_cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp_path, oc_cfg_path)
+    print(f"[opencode] Updated {oc_cfg_path}")
+    print(f"  Provider baseURL : {router_url(cfg)}/v1 ({len(models)} models/pools)")
+    if not args.keep_default_model:
+        print(f"  Default model    : llm-stack/{primary_model}")
+        print(f"  Small model      : llm-stack/{small_model}")
+        print(f"  Plan agent model : llm-stack/{plan_model}")
+    else:
+        print("  Default models   : preserved (--keep-default-model)")
+
+    if not args.no_agents:
+        os.makedirs(agents_dir, exist_ok=True)
+        for fname, content in agent_files.items():
+            fpath = os.path.join(agents_dir, fname)
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write(content)
+        print(f"[opencode] Installed subagents in {agents_dir}: {', '.join(sorted(agent_files.keys()))}")
+
+    if not args.no_skill:
+        os.makedirs(os.path.dirname(skill_path), exist_ok=True)
+        with open(skill_path, "w", encoding="utf-8") as f:
+            f.write(skill_content)
+        print(f"[opencode] Installed global skill: {skill_path}")
+
+    print("\nTip: Run 'llm-stack opencode wrapper' to print a shell wrapper that auto-starts llm-stack.")
+
+
+def cmd_opencode_status(args):
+    cfg = load_config()
+    rurl = router_url(cfg)
+    oc_dir = _default_opencode_dir(args.config_dir)
+    oc_cfg_path = os.path.join(oc_dir, "opencode.json")
+    agents_dir = os.path.join(oc_dir, "agents")
+    skill_path = os.path.join(oc_dir, "skills", "llm-stack", "SKILL.md")
+
+    print("=== OPENCODE INTEGRATION STATUS ===")
+    print(f"Config dir : {oc_dir}")
+    print(f"Router API : {rurl} ({'UP' if http_is_up(f'{rurl}/health') else 'DOWN'})")
+
+    if os.path.exists(oc_cfg_path):
+        try:
+            with open(oc_cfg_path, "r", encoding="utf-8") as f:
+                oc_cfg = json.load(f)
+            prov = (oc_cfg.get("provider") or {}).get("llm-stack")
+            if prov:
+                base_url = (prov.get("options") or {}).get("baseURL", "-")
+                n_models = len(prov.get("models") or {})
+                url_match = "OK" if base_url == f"{rurl}/v1" else f"MISMATCH (expected {rurl}/v1)"
+                print(f"opencode.json : PRESENT | provider.llm-stack = {base_url} [{url_match}] ({n_models} models)")
+                print(f"  model       : {oc_cfg.get('model', '(unset)')}")
+                print(f"  small_model : {oc_cfg.get('small_model', '(unset)')}")
+                plan_m = ((oc_cfg.get("agent") or {}).get("plan") or {}).get("model", "(unset)")
+                print(f"  agent.plan  : {plan_m}")
+            else:
+                print("opencode.json : PRESENT (provider 'llm-stack' not configured; run 'llm-stack opencode init')")
+        except Exception as exc:
+            print(f"opencode.json : ERROR ({exc})")
+    else:
+        print("opencode.json : MISSING (run 'llm-stack opencode init')")
+
+    expected_agents = ("llm-architect.md", "llm-coder.md", "llm-reviewer.md")
+    present_agents = [a for a in expected_agents if os.path.exists(os.path.join(agents_dir, a))]
+    print(f"Subagents     : {len(present_agents)}/{len(expected_agents)} ({', '.join(present_agents) if present_agents else 'none'})")
+    print(f"Global skill  : {'INSTALLED' if os.path.exists(skill_path) else 'MISSING'} ({skill_path})")
+
+
+def cmd_opencode_wrapper():
+    cfg = load_config()
+    rurl = router_url(cfg)
+    print(
+        "# Add this function to ~/.bashrc or ~/.zshrc to auto-start llm-stack\n"
+        "# whenever you open OpenCode (works identically in WSL and over SSH):\n"
+        "opencode() {\n"
+        f"  curl -sf {rurl}/health >/dev/null 2>&1 || llm-stack start\n"
+        '  command opencode "$@"\n'
+        "}"
+    )
 
 
 # --- BENCHMARK / CHAT / DELEGATE ---
@@ -1876,6 +2314,51 @@ def build_parser():
     p_rrm = rsub.add_parser("remove", help="Remove a role")
     p_rrm.add_argument("role")
 
+    p_pool = sub.add_parser("pool", help="Manage load-balanced pools with automatic failover")
+    psub = p_pool.add_subparsers(dest="pool_cmd")
+
+    psub.add_parser("list", help="List all configured pools")
+
+    p_padd = psub.add_parser("add", help="Add or update a load-balanced pool")
+    p_padd.add_argument("pool", help="Pool name (e.g. auto-code, auto-fast)")
+    p_padd.add_argument("targets", nargs="+", help="Ordered list of role names or <node>/<model> targets")
+    p_padd.add_argument(
+        "--strategy",
+        choices=VALID_POOL_STRATEGIES,
+        default="least-busy",
+        help="Routing strategy: least-busy (default), round-robin, or failover",
+    )
+    p_padd.add_argument("--desc", default="", help="Pool description")
+
+    p_prm = psub.add_parser("remove", help="Remove a pool")
+    p_prm.add_argument("pool")
+
+    p_oc = sub.add_parser("opencode", help="Configure OpenCode to use llm-stack (provider, subagents, global skill)")
+    osub = p_oc.add_subparsers(dest="opencode_cmd")
+
+    for oc_alias in ("init", "sync"):
+        p_oi = osub.add_parser(
+            oc_alias,
+            help="Install or sync OpenCode provider config, subagents, and global skill",
+        )
+        p_oi.add_argument("--config-dir", help="OpenCode config directory (default: ~/.config/opencode)")
+        p_oi.add_argument("--model", help="Override default primary model/pool under llm-stack")
+        p_oi.add_argument("--small-model", help="Override small_model/pool under llm-stack")
+        p_oi.add_argument("--plan-model", help="Override agent.plan model/pool under llm-stack")
+        p_oi.add_argument(
+            "--keep-default-model",
+            action="store_true",
+            help="Only register provider/subagents/skill without changing default model or small_model",
+        )
+        p_oi.add_argument("--no-agents", action="store_true", help="Skip installing Markdown subagents")
+        p_oi.add_argument("--no-skill", action="store_true", help="Skip installing the global llm-stack skill")
+        p_oi.add_argument("--dry-run", action="store_true", help="Preview changes without writing files")
+
+    p_os = osub.add_parser("status", help="Check OpenCode integration status")
+    p_os.add_argument("--config-dir", help="OpenCode config directory (default: ~/.config/opencode)")
+
+    osub.add_parser("wrapper", help="Print a bash/zsh wrapper function to auto-start llm-stack before opencode")
+
     return p
 
 
@@ -1929,6 +2412,24 @@ def main():
             cmd_role_remove(args)
         else:
             parser.parse_args(["role", "--help"])
+    elif args.cmd == "pool":
+        if args.pool_cmd == "list":
+            cmd_pool_list()
+        elif args.pool_cmd == "add":
+            cmd_pool_add(args)
+        elif args.pool_cmd == "remove":
+            cmd_pool_remove(args)
+        else:
+            parser.parse_args(["pool", "--help"])
+    elif args.cmd == "opencode":
+        if args.opencode_cmd in ("init", "sync"):
+            cmd_opencode_init(args)
+        elif args.opencode_cmd == "status":
+            cmd_opencode_status(args)
+        elif args.opencode_cmd == "wrapper":
+            cmd_opencode_wrapper()
+        else:
+            parser.parse_args(["opencode", "--help"])
     else:
         parser.print_help()
 

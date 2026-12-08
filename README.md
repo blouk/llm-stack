@@ -7,7 +7,8 @@ Orchestrate multiple local and remote Ollama instances (via encrypted SSH tunnel
 ## Features
 
 - **Unified API endpoint** on `http://127.0.0.1:11400` with full streaming (SSE & NDJSON), compatible with OpenAI clients (Continue, Cline, Roo Code, Open WebUI, OpenAI SDK) and native Ollama clients.
-- **Role-based & explicit routing**: call logical roles (`code-fast`, `chat-general`, `architect-14b`, …) or target any backend directly with `<node>/<model>`.
+- **Role-based, pool-based & explicit routing**: call logical roles (`code-fast`, `chat-general`, `architect-14b`, …), load-balanced pools with automatic failover (`auto-agent`, `auto-code`, `auto-fast`, …), or target any backend directly with `<node>/<model>`.
+- **OpenCode integration** (`llm-stack opencode init`): automatically configures OpenCode with a unified `llm-stack` provider, load-balanced defaults (`model`, `small_model`, `agent.plan`), Markdown subagents (`@llm-architect`, `@llm-coder`, `@llm-reviewer`), and a global skill.
 - **Dynamic hot-plug node management**: add, disable, re-enable, or remove machines without restarting the router, with automatic local port allocation for SSH tunnels.
 - **Dynamic parallel multi-machine code review** (`llm-stack review`): automatically discovers all online machines, assigns complementary review lenses in parallel across available GPUs, and synthesizes a unified severity-ranked report using the fastest responsive node.
 - **Zero external dependencies**: requires only Python 3 standard library, `ssh`, and `ollama`.
@@ -61,6 +62,40 @@ llm-stack role add architect-14b gpu2 qwen2.5-coder:14b --ctx 8192
 llm-stack role remove architect-14b
 ```
 
+### Manage load-balanced pools (with automatic failover)
+```bash
+llm-stack pool list
+
+# Least-busy (default): prefers first idle target, spills concurrent requests to other GPUs, auto-failover if a node is offline
+llm-stack pool add auto-code code-fast lou-7b --strategy least-busy
+
+# Failover: always prefers the first healthy target, falls back seamlessly if unreachable
+llm-stack pool add auto-fast lou-fast chat-general --strategy failover
+
+# Round-robin: distributes requests evenly across healthy targets
+llm-stack pool add auto-rr code-fast lou-7b --strategy round-robin
+
+llm-stack pool remove auto-rr
+```
+
+### OpenCode integration (WSL & SSH)
+```bash
+# Install/sync ~/.config/opencode/opencode.json, subagents, and global skill
+llm-stack opencode init
+
+# Preview without writing files
+llm-stack opencode init --dry-run
+
+# Keep your existing default OpenCode model (only add llm-stack provider, subagents, and skill)
+llm-stack opencode init --keep-default-model
+
+# Verify installation and router sync
+llm-stack opencode status
+
+# Print a bash/zsh wrapper that auto-starts llm-stack whenever you open OpenCode
+llm-stack opencode wrapper
+```
+
 ### Direct prompts, parallel code review & multi-agent delegation
 ```bash
 # Query a role or <node>/<model> directly with live streaming
@@ -93,4 +128,4 @@ llm-stack delegate "Create a FastAPI todo list API backed by SQLite"
 
 - **OpenAI-compatible base URL**: `http://127.0.0.1:11400/v1` (API key: any non-empty string, e.g. `local`)
 - **Native Ollama base URL**: `http://127.0.0.1:11400`
-- **Model names**: any configured role (`code-fast`, `architect-14b`, …) or `<node>/<model>`.
+- **Model names**: any configured pool (`auto-agent`, `auto-code`, …), role (`code-fast`, `architect-14b`, …), or `<node>/<model>`.

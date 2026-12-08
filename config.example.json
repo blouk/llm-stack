@@ -29,5 +29,15 @@
         "num_ctx": 16384
       }
     }
+  },
+  "pools": {
+    "auto-code": {
+      "strategy": "least-busy",
+      "targets": [
+        "code-fast",
+        "remote1/qwen2.5-coder:7b"
+      ],
+      "description": "Load-balanced coding pool across local and remote nodes with automatic failover"
+    }
   }
 }
