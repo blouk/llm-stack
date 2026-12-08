@@ -54,8 +54,8 @@ def start_backend(name, binfo):
                 "OLLAMA_CONTEXT_LENGTH": "16384",
                 "OLLAMA_FLASH_ATTENTION": "1",
                 "OLLAMA_KV_CACHE_TYPE": "q8_0",
-                "OLLAMA_KEEP_ALIVE": "15m",
-                "OLLAMA_MAX_LOADED_MODELS": "2",
+                "OLLAMA_KEEP_ALIVE": "30m",
+                "OLLAMA_MAX_LOADED_MODELS": "1",
             }
         )
         log_path = os.path.join(LOG_DIR, f"ollama-{name}.log")
@@ -769,10 +769,18 @@ def cmd_doctor():
                 needs_systemd_tip.append((bname, binfo.get("ssh_host", bname)))
 
     if needs_systemd_tip:
-        print("\n  Tip (systemd drop-in for remote Ollama nodes):")
-        print("    sudo mkdir -p /etc/systemd/system/ollama.service.d")
-        print("    printf '[Service]\\nEnvironment=\"OLLAMA_FLASH_ATTENTION=1\"\\nEnvironment=\"OLLAMA_KV_CACHE_TYPE=q8_0\"\\nEnvironment=\"OLLAMA_KEEP_ALIVE=30m\"\\nEnvironment=\"OLLAMA_MAX_LOADED_MODELS=1\"\\n' | sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf")
-        print("    sudo systemctl daemon-reload && sudo systemctl restart ollama")
+        print("\n  Tip (copy-paste from this machine to configure remote Ollama systemd drop-ins):")
+        dropin = (
+            "sudo mkdir -p /etc/systemd/system/ollama.service.d && "
+            "printf '[Service]\\nEnvironment=OLLAMA_FLASH_ATTENTION=1\\n"
+            "Environment=OLLAMA_KV_CACHE_TYPE=q8_0\\n"
+            "Environment=OLLAMA_KEEP_ALIVE=30m\\n"
+            "Environment=OLLAMA_MAX_LOADED_MODELS=1\\n' "
+            "| sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf >/dev/null && "
+            "sudo systemctl daemon-reload && sudo systemctl restart ollama"
+        )
+        for _, shost in needs_systemd_tip:
+            print(f'    ssh -t {shost} "{dropin}"')
 
     # 3. Baked num_ctx check for /v1 safety
     print("\n--- Role Baked num_ctx Audit (/v1 OpenCode Safety) ---")
