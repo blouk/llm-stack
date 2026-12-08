@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 import cli
-from llm_stack import core, fix, nodes, opencode
+from llm_stack import chat, core, fix, nodes, opencode
 
 
 class TestCorePidGuard(unittest.TestCase):
@@ -81,19 +81,46 @@ class TestModelsAndOpenCode(unittest.TestCase):
         perms = opencode._default_opencode_permissions()
         self.assertEqual(perms["edit"], "ask")
         self.assertEqual(perms["bash"]["git push*"], "deny")
-        agents = opencode._render_opencode_agents("auto-architect", "auto-code")
+        self.assertEqual(perms["bash"]["llm-stack stats*"], "allow")
+        agents = opencode._render_opencode_agents("auto-architect", "auto-code", primary_review="auto-agent")
+        self.assertIn("mode: primary", agents["review.md"])
+        self.assertIn("edit: deny", agents["review.md"])
+        self.assertIn("bash: deny", agents["review.md"])
         self.assertIn("edit: deny", agents["llm-reviewer.md"])
         self.assertIn("bash: deny", agents["llm-reviewer.md"])
         self.assertIn("edit: deny", agents["llm-architect.md"])
         self.assertIn("bash: deny", agents["llm-architect.md"])
         self.assertIn('"git push*": deny', agents["llm-coder.md"])
+        cmds = opencode._render_opencode_commands()
+        self.assertIn("review.md", cmds)
+        self.assertIn("stack.md", cmds)
+        self.assertTrue(opencode._is_cloud_model("anthropic/claude-sonnet-4"))
+        self.assertFalse(opencode._is_cloud_model("llm-stack/auto-agent"))
+
+    def test_zero_role_ask_resolution(self):
+        cfg = {
+            "backends": {"local": {}, "lou": {}},
+            "roles": {"code-fast": {}},
+            "pools": {"auto-agent": {}},
+        }
+        self.assertEqual(chat.resolve_ask_args(cfg, ["explain", "this"]), ("auto-agent", "explain this"))
+        self.assertEqual(chat.resolve_ask_args(cfg, ["code-fast", "write", "tests"]), ("code-fast", "write tests"))
+        self.assertEqual(chat.resolve_ask_args(cfg, ["lou/qwen3:4b", "hi"]), ("lou/qwen3:4b", "hi"))
 
     def test_cli_parser_has_all_subcommands(self):
         parser = cli.build_parser()
-        args = parser.parse_args(["review", "--branch", "main", "--synth-role", "nwi-glm", "--no-static"])
-        self.assertEqual(args.branch, "main")
+        args = parser.parse_args(["review", "--fast", "--synth-role", "nwi-glm", "--no-static"])
+        self.assertTrue(args.fast)
         self.assertEqual(args.synth_role, "nwi-glm")
         self.assertTrue(args.no_static)
+        args_ask = parser.parse_args(["ask", "explain", "this"])
+        self.assertEqual(args_ask.prompt, ["explain", "this"])
+        args_auto = parser.parse_args(["auto", "--apply", "--bench"])
+        self.assertTrue(args_auto.apply)
+        self.assertTrue(args_auto.bench)
+        args_sync = parser.parse_args(["sync", "--auto", "--dry-run"])
+        self.assertTrue(args_sync.auto)
+        self.assertTrue(args_sync.dry_run)
         args_stats = parser.parse_args(["stats", "--json", "-n", "10"])
         self.assertTrue(args_stats.json)
         self.assertEqual(args_stats.limit, 10)

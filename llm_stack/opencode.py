@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 
 from .core import http_is_up, is_enabled, load_config, router_url
@@ -81,14 +82,30 @@ def _default_opencode_permissions():
             "git log*": "allow",
             "git show*": "allow",
             "llm-stack status*": "allow",
+            "llm-stack stats*": "allow",
             "llm-stack review*": "allow",
             "git push*": "deny",
         },
     }
 
 
-def _render_opencode_agents(primary_plan, primary_code):
+def _render_opencode_agents(primary_plan, primary_code, primary_review=None):
+    review_model = primary_review or primary_plan
     return {
+        "review.md": (
+            "---\n"
+            "description: Strict read-only code reviewer running via llm-stack (Tab-switchable primary agent)\n"
+            "mode: primary\n"
+            f"model: llm-stack/{review_model}\n"
+            "permission:\n"
+            "  edit: deny\n"
+            "  bash: deny\n"
+            "---\n"
+            "You are a strict, read-only senior code reviewer running via llm-stack.\n"
+            "Inspect ONLY real files you have read; NEVER invent missing files, endpoints, or frameworks.\n"
+            "Report concrete, verifiable bugs, crashes, race conditions, and security issues ordered by severity with exact file paths and line numbers.\n"
+            "If no real bugs exist, say so concisely. Never attempt to edit files or run shell commands.\n"
+        ),
         "llm-architect.md": (
             "---\n"
             "description: Architecture, planning, and deep technical analysis offloaded via llm-stack\n"
@@ -124,7 +141,7 @@ def _render_opencode_agents(primary_plan, primary_code):
             "---\n"
             "description: Code reviewer running on secondary GPU with automatic fallback via llm-stack\n"
             "mode: subagent\n"
-            f"model: llm-stack/{primary_plan}\n"
+            f"model: llm-stack/{review_model}\n"
             "permission:\n"
             "  edit: deny\n"
             "  bash: deny\n"
@@ -134,6 +151,42 @@ def _render_opencode_agents(primary_plan, primary_code):
             "Report findings ordered by severity with file paths and line numbers. Do not edit files or run shell commands.\n"
         ),
     }
+
+
+def _render_opencode_commands():
+    """Render global OpenCode slash commands (/review and /stack)."""
+    return {
+        "review.md": (
+            "---\n"
+            "description: Run parallel multi-GPU code review via llm-stack (auto-detects diff/branch/commit/files)\n"
+            "agent: plan\n"
+            "---\n"
+            "Run `llm-stack review $ARGUMENTS` via the shell tool and present the verified findings clearly.\n"
+            "Do NOT edit any files or run git commit/push. If no concrete bugs were found, state that concisely.\n"
+        ),
+        "stack.md": (
+            "---\n"
+            "description: Show llm-stack GPU cluster status, loaded models, and live router latency stats\n"
+            "agent: plan\n"
+            "---\n"
+            "Run `llm-stack status` and `llm-stack stats` via the shell tool and summarize active GPUs, loaded models, and latency.\n"
+        ),
+    }
+
+
+def _is_cloud_model(model_id):
+    return isinstance(model_id, str) and "/" in model_id and not model_id.startswith("llm-stack/")
+
+
+def _try_opencode_reload():
+    oc_bin = shutil.which("opencode")
+    if not oc_bin:
+        return False
+    try:
+        proc = subprocess.run([oc_bin, "reload"], capture_output=True, text=True, timeout=4)
+        return proc.returncode == 0
+    except Exception:
+        return False
 
 
 def _render_opencode_skill(cfg):
@@ -195,6 +248,7 @@ def cmd_opencode_init(args):
     oc_dir = _default_opencode_dir(args.config_dir)
     oc_cfg_path = os.path.join(oc_dir, "opencode.json")
     agents_dir = os.path.join(oc_dir, "agents")
+    commands_dir = os.path.join(oc_dir, "commands")
     skill_path = os.path.join(oc_dir, "skills", "llm-stack", "SKILL.md")
 
     models = _build_opencode_models(cfg)
@@ -209,11 +263,15 @@ def cmd_opencode_init(args):
         ("auto-fast", "lou-fast", "auto-agent", "chat-general"), models
     )
     plan_model = args.plan_model or _pick_first_available(
-        ("auto-architect", "architect-14b", "reasoner-8b", primary_model), models
+        ("auto-architect", "architect-14b", "nwi-glm", primary_model), models
     )
     coder_model = _pick_first_available(
         ("auto-code", "code-fast", "lou-7b", primary_model), models
     )
+    # Prefer >=16k context for the interactive Review primary agent to avoid context truncation in OpenCode
+    review_model = plan_model
+    if models[review_model]["limit"]["context"] < 16384 and models[primary_model]["limit"]["context"] >= 16384:
+        review_model = primary_model
 
     for label, choice in (("model", primary_model), ("small-model", small_model), ("plan-model", plan_model)):
         if choice not in models:
@@ -248,7 +306,21 @@ def cmd_opencode_init(args):
     }
     oc_cfg["provider"] = providers
 
-    if not args.keep_default_model:
+    existing_primary = existing.get("model")
+    auto_hybrid = (
+        not args.keep_default_model
+        and not getattr(args, "local_primary", False)
+        and not args.model
+        and (getattr(args, "hybrid", False) or _is_cloud_model(existing_primary))
+    )
+
+    if args.keep_default_model:
+        mode_desc = "preserved (--keep-default-model)"
+    elif auto_hybrid:
+        # Hybrid mode: keep cloud primary orchestrator, offload small_model/titles + subagents + /review to local GPUs
+        oc_cfg["small_model"] = f"llm-stack/{small_model}"
+        mode_desc = f"hybrid (primary={existing_primary or '(unset)'}, small=llm-stack/{small_model})"
+    else:
         oc_cfg["model"] = f"llm-stack/{primary_model}"
         oc_cfg["small_model"] = f"llm-stack/{small_model}"
         agents_cfg = dict(oc_cfg.get("agent", {})) if isinstance(oc_cfg.get("agent"), dict) else {}
@@ -258,6 +330,7 @@ def cmd_opencode_init(args):
             plan_cfg.setdefault("permission", {"edit": "deny"})
         agents_cfg["plan"] = plan_cfg
         oc_cfg["agent"] = agents_cfg
+        mode_desc = "local"
 
     permissions_updated = False
     if not getattr(args, "no_permissions", False):
@@ -266,16 +339,24 @@ def cmd_opencode_init(args):
             oc_cfg.pop("permissions", None)
             oc_cfg["permission"] = _default_opencode_permissions()
             permissions_updated = True
+        elif isinstance(oc_cfg.get("permission"), dict):
+            bash_p = oc_cfg["permission"].get("bash")
+            if isinstance(bash_p, dict) and "llm-stack stats*" not in bash_p:
+                bash_p["llm-stack stats*"] = "allow"
 
-    agent_files = _render_opencode_agents(plan_model, coder_model)
+    agent_files = _render_opencode_agents(plan_model, coder_model, primary_review=review_model)
+    command_files = _render_opencode_commands()
     skill_content = _render_opencode_skill(cfg)
 
     if args.dry_run:
         print(f"[dry-run] Target OpenCode directory: {oc_dir}")
+        print(f"[dry-run] Mode: {mode_desc}")
         print(f"[dry-run] Would write {oc_cfg_path}:")
         print(json.dumps(oc_cfg, indent=2, ensure_ascii=False))
         if not args.no_agents:
             print(f"[dry-run] Would write agents in {agents_dir}: {', '.join(sorted(agent_files.keys()))}")
+        if not getattr(args, "no_commands", False):
+            print(f"[dry-run] Would write slash commands in {commands_dir}: {', '.join(sorted(command_files.keys()))}")
         if not args.no_skill:
             print(f"[dry-run] Would write skill: {skill_path}")
         return
@@ -293,10 +374,11 @@ def cmd_opencode_init(args):
     os.replace(tmp_path, oc_cfg_path)
     print(f"[opencode] Updated {oc_cfg_path}")
     print(f"  Provider baseURL : {router_url(cfg)}/v1 ({len(models)} models/pools)")
-    if not args.keep_default_model:
+    if mode_desc == "local":
         print(f"  Default model    : llm-stack/{primary_model}")
         print(f"  Small model      : llm-stack/{small_model}")
         print(f"  Plan agent model : llm-stack/{plan_model}")
+        print(f"  Review agent     : llm-stack/{review_model} (read-only Tab agent)")
         primary_ctx = models[primary_model]["limit"]["context"]
         if primary_ctx < 16384:
             print(
@@ -304,7 +386,7 @@ def cmd_opencode_init(args):
                 "OpenCode agent loops may silently truncate context and hallucinate."
             )
     else:
-        print("  Default models   : preserved (--keep-default-model)")
+        print(f"  Model mode       : {mode_desc}")
 
     if permissions_updated:
         print("  Permissions      : safe defaults installed (edit=ask, bash=ask, git push=deny)")
@@ -319,7 +401,15 @@ def cmd_opencode_init(args):
             fpath = os.path.join(agents_dir, fname)
             with open(fpath, "w", encoding="utf-8") as f:
                 f.write(content)
-        print(f"[opencode] Installed subagents in {agents_dir}: {', '.join(sorted(agent_files.keys()))}")
+        print(f"[opencode] Installed agents in {agents_dir}: {', '.join(sorted(agent_files.keys()))}")
+
+    if not getattr(args, "no_commands", False):
+        os.makedirs(commands_dir, exist_ok=True)
+        for fname, content in command_files.items():
+            fpath = os.path.join(commands_dir, fname)
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write(content)
+        print(f"[opencode] Installed slash commands in {commands_dir}: {', '.join('/' + k[:-3] for k in sorted(command_files.keys()))}")
 
     if not args.no_skill:
         os.makedirs(os.path.dirname(skill_path), exist_ok=True)
@@ -327,7 +417,10 @@ def cmd_opencode_init(args):
             f.write(skill_content)
         print(f"[opencode] Installed global skill: {skill_path}")
 
-    print("\nTip: Run 'llm-stack opencode wrapper' to print a shell wrapper that auto-starts llm-stack.")
+    if not getattr(args, "no_reload", False) and _try_opencode_reload():
+        print("[opencode] Reloaded live OpenCode server config.")
+
+    print("\nTip: Press Tab in OpenCode to switch to the read-only 'review' agent, or run '/review' / '/stack'.")
 
 
 def cmd_opencode_status(args):
@@ -336,6 +429,7 @@ def cmd_opencode_status(args):
     oc_dir = _default_opencode_dir(args.config_dir)
     oc_cfg_path = os.path.join(oc_dir, "opencode.json")
     agents_dir = os.path.join(oc_dir, "agents")
+    commands_dir = os.path.join(oc_dir, "commands")
     skill_path = os.path.join(oc_dir, "skills", "llm-stack", "SKILL.md")
 
     print("=== OPENCODE INTEGRATION STATUS ===")
@@ -369,9 +463,12 @@ def cmd_opencode_status(args):
     else:
         print("opencode.json : MISSING (run 'llm-stack opencode init')")
 
-    expected_agents = ("llm-architect.md", "llm-coder.md", "llm-reviewer.md")
+    expected_agents = ("review.md", "llm-architect.md", "llm-coder.md", "llm-reviewer.md")
     present_agents = [a for a in expected_agents if os.path.exists(os.path.join(agents_dir, a))]
-    print(f"Subagents     : {len(present_agents)}/{len(expected_agents)} ({', '.join(present_agents) if present_agents else 'none'})")
+    print(f"Agents        : {len(present_agents)}/{len(expected_agents)} ({', '.join(present_agents) if present_agents else 'none'})")
+    expected_cmds = ("review.md", "stack.md")
+    present_cmds = [c for c in expected_cmds if os.path.exists(os.path.join(commands_dir, c))]
+    print(f"Slash cmds    : {len(present_cmds)}/{len(expected_cmds)} ({', '.join('/' + c[:-3] for c in present_cmds) if present_cmds else 'none'})")
     print(f"Global skill  : {'INSTALLED' if os.path.exists(skill_path) else 'MISSING'} ({skill_path})")
 
 

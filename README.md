@@ -23,16 +23,15 @@ OpenCode / Continue / Cline / curl / CLI
 chmod +x llm-stack router.py cli.py
 ln -sf "$(pwd)/llm-stack" ~/.local/bin/llm-stack
 
-# Start with local Ollama + router
+# Start local Ollama + router
 llm-stack start
 
-# Add a remote GPU over an encrypted SSH tunnel (hot-reload, no restart needed)
-llm-stack node add gpu2 --ssh user@192.168.1.50 --desc "Secondary Linux GPU"
+# Add a remote GPU over SSH and auto-configure roles, pools, num_ctx & OpenCode in one step
+llm-stack node add gpu2 --ssh user@192.168.1.50 --auto
 
-# Define roles and a load-balanced pool with automatic failover
-llm-stack role add code-fast local qwen2.5-coder:7b --ctx 16384
-llm-stack role add gpu2-7b   gpu2  qwen2.5-coder:7b --ctx 8192
-llm-stack pool add auto-code code-fast gpu2-7b --strategy fastest
+# Or inspect hardware + recommended roles/pools at any time
+llm-stack auto            # preview detected GPU/VRAM/RAM, model capabilities & recommended pools
+llm-stack sync --auto     # apply auto-config -> bake num_ctx -> sync & reload OpenCode
 
 # Check everything is online
 llm-stack status
@@ -44,22 +43,26 @@ llm-stack status
 
 ## 2. Real-World Workflows
 
-### Review changes before committing (and apply safe fixes)
+### Review changes before committing (zero flags required)
 
 ```bash
-# 1. Review your current git diff with a specific focus
-llm-stack review --diff --focus "race conditions and error handling"
+# 1. Zero-arg review: auto-detects uncommitted diff -> feature branch diff -> latest commit
+llm-stack review
 
-# Or review a full feature branch or a single commit
-llm-stack review --branch main
-llm-stack review --commit HEAD~1
+# Or pass a branch, commit, file, or folder directly (type auto-detected)
+llm-stack review main               # git diff main...HEAD
+llm-stack review HEAD~1             # patch for commit HEAD~1
+llm-stack review router.py --fast   # single-GPU fast pass
+llm-stack review router.py --deep   # 14B+/30B MoE deep pass
 
-# 2. Preview safe SEARCH/REPLACE fixes from the saved review (run/last-review.md)
+# 2. Preview or apply safe SEARCH/REPLACE fixes from run/last-review.md
 llm-stack fix --dry-run
-
-# 3. Export a git-apply patch or apply interactively with syntax checks
 llm-stack fix --patch fixes.patch
 llm-stack fix
+
+# Quick zero-role prompts (also supports piped stdin)
+llm-stack ask "Write a Python retry decorator with exponential backoff"
+git diff | llm-stack ask "Write a concise commit message for this diff"
 ```
 
 Before calling any LLM, `llm-stack review` automatically runs local static checks (`ast.parse`, `json.loads`, `bash -n`, plus `ruff` and `shellcheck` if installed) and injects those verified diagnostics into the review.
@@ -97,25 +100,20 @@ No concrete bugs were found.
 
 ---
 
-### Connect OpenCode (with real `num_ctx` and safe permissions)
+### Connect OpenCode (with real `num_ctx`, Tab `Review` agent & `/review`)
 
-Ollama ignores `options.num_ctx` on its OpenAI `/v1/chat/completions` endpoint. Bake your configured context sizes into lightweight Ollama model aliases first (zero duplicate weights on disk), then initialize OpenCode:
+Ollama ignores `options.num_ctx` on its OpenAI `/v1/chat/completions` endpoint. One command bakes your `num_ctx` variants (zero duplicate weights on disk), updates `opencode.json`, installs agents & slash commands, and hot-reloads OpenCode:
 
 ```bash
-# 1. Bake each role's num_ctx into Ollama variants and update config.json
-llm-stack model sync-ctx --dry-run
-llm-stack model sync-ctx --update-config
-
-# 2. Configure ~/.config/opencode/opencode.json, subagents, and global skill
-llm-stack opencode init
-llm-stack opencode status
+llm-stack sync
 ```
 
-`llm-stack opencode init` installs safe defaults out of the box:
-- Main agent: `edit: ask`, `bash: ask` (read-only `git status/diff/log` allowed), **`git push*: deny`**.
-- `@llm-reviewer` & `@llm-architect`: strictly read-only (`edit: deny`, `bash: deny`).
-- `@llm-coder`: `edit: ask`, `git commit*/push*/reset*` denied.
-- Use `--keep-default-model` if you want to keep a cloud model as your primary OpenCode orchestrator and only offload subagents to `llm-stack`.
+What gets configured in `~/.config/opencode/`:
+- **Safe permissions**: `edit: ask`, `bash: ask` (read-only `git` & `llm-stack` allowed), **`git push*: deny`**.
+- **Tab-switchable `review` primary agent**: 100% read-only (`edit: deny`, `bash: deny`) on your 16k+ pool.
+- **Slash commands**: `/review [target]` (runs multi-GPU chunked `llm-stack review`) and `/stack` (live GPU status & stats).
+- **Subagents**: `@llm-reviewer`, `@llm-architect` (read-only), and `@llm-coder`.
+- **Automatic Hybrid mode**: if `opencode.json` already uses a cloud primary model (Claude/Gemini/GPT), `llm-stack opencode sync` preserves it automatically and only offloads `small_model` (titles), subagents, and `/review` to your local GPUs (pass `--local-primary` to force 100% local).
 
 ---
 
@@ -165,12 +163,13 @@ The router also runs a background SSH watchdog (configurable via `LLM_STACK_WATC
 | Group | Commands |
 | --- | --- |
 | **Lifecycle** | `start`, `stop`, `restart`, `status`, `stats [-n N] [--json]`, `logs`, `warmup`, `test` |
-| **Nodes** | `node list`, `node add <name> (--ssh <host> \| --url <http>)`, `node enable\|disable\|remove <name>` |
+| **Auto & Sync** | `auto [--apply] [--bench]`, `sync [--auto] [--dry-run]` |
+| **Nodes** | `node list`, `node add <name> (--ssh <host> \| --url <http>) [--auto]`, `node enable\|disable\|remove <name>` |
 | **Roles** | `role list`, `role add <role> <node> <model> [--ctx N]`, `role remove <role>` |
 | **Pools** | `pool list`, `pool add <pool> <targets...> [--strategy least-busy\|fastest\|failover\|round-robin]`, `pool remove <pool>` |
 | **Models** | `model list`, `model sync-ctx [--role R] [--dry-run] [--update-config]` |
-| **OpenCode** | `opencode init\|sync [--keep-default-model] [--reset-permissions] [--dry-run]`, `opencode status`, `opencode wrapper` |
-| **Workflows** | `ask <role> <prompt>`, `review <paths...> [--diff\|--branch\|--commit] [--deep] [--synth-role R] [--list-files]`, `fix [paths\|report] [--dry-run\|--patch]`, `delegate <task>` |
+| **OpenCode** | `opencode init\|sync [--hybrid\|--local-primary\|--reset-permissions] [--dry-run]`, `opencode status`, `opencode wrapper` |
+| **Workflows** | `ask [role\|pool] <prompt>` (or stdin), `review [file\|dir\|branch\|commit] [--fast\|--deep\|--synth-role R]`, `fix [paths\|report]`, `delegate <task>` |
 
 ---
 
@@ -181,8 +180,9 @@ router.py            # Multi-machine OpenAI (/v1) + Ollama (/api) HTTP router, m
 cli.py               # CLI entry point and argument parser
 llm_stack/
   core.py            # Config, HTTP helpers, port finder, PID reuse guard
-  nodes.py           # Lifecycle, node/role/pool CRUD, model sync-ctx, stats & logs
-  opencode.py        # OpenCode provider, safe permissions, subagents & global skill
+  nodes.py           # Lifecycle, auto-start, node/role/pool CRUD, model sync-ctx, stats & logs
+  autoconfig.py      # Hardware/model auto-discovery (GPU/VRAM/RAM/tools) & one-command sync
+  opencode.py        # OpenCode provider, Tab Review agent, /review & /stack commands, hybrid mode & reload
   chat.py            # Streaming chat, warmup, benchmark, ask & delegate
   review.py          # Chunked multi-GPU review, AST outlines, static pre-pass & ground-truth synthesis
   fix.py             # Safe SEARCH/REPLACE fixer with syntax checks & diff preview

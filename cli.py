@@ -213,10 +213,22 @@ def build_parser():
         p_oi.add_argument(
             "--keep-default-model",
             action="store_true",
-            help="Only register provider/subagents/skill without changing default model or small_model",
+            help="Only register provider/agents/commands/skill without changing default model or small_model",
         )
-        p_oi.add_argument("--no-agents", action="store_true", help="Skip installing Markdown subagents")
+        p_oi.add_argument(
+            "--hybrid",
+            action="store_true",
+            help="Hybrid mode: keep primary cloud model, offload small_model/titles, subagents & /review to llm-stack",
+        )
+        p_oi.add_argument(
+            "--local-primary",
+            action="store_true",
+            help="Force llm-stack as primary model even if a cloud model is already configured",
+        )
+        p_oi.add_argument("--no-agents", action="store_true", help="Skip installing Markdown agents")
+        p_oi.add_argument("--no-commands", action="store_true", help="Skip installing OpenCode slash commands (/review, /stack)")
         p_oi.add_argument("--no-skill", action="store_true", help="Skip installing the global llm-stack skill")
+        p_oi.add_argument("--no-reload", action="store_true", help="Skip calling 'opencode reload' after syncing")
         p_oi.add_argument(
             "--no-permissions",
             action="store_true",
