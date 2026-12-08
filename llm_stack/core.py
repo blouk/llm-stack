@@ -5,9 +5,11 @@ import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import difflib
 import glob
+import http.client
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -91,16 +93,84 @@ def wait_http(url, max_tries=25, interval=0.5):
     return False
 
 
-def http_post_json(url, payload, timeout=300.0):
+class RequestCancelled(RuntimeError):
+    """Raised when an in-flight HTTP request is cancelled via cancel_event."""
+
+
+def http_post_json(url, payload, timeout=300.0, cancel_event=None):
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        backend = r.headers.get("X-LLM-Backend", "?")
-        model = r.headers.get("X-LLM-Model", "?")
-        body = json.loads(r.read().decode("utf-8"))
+    if cancel_event is None:
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            backend = r.headers.get("X-LLM-Backend", "?")
+            model = r.headers.get("X-LLM-Model", "?")
+            body = json.loads(r.read().decode("utf-8"))
+            return body, backend, model
+
+    if cancel_event.is_set():
+        raise RequestCancelled("Request cancelled before dispatch")
+
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    is_https = parsed.scheme == "https"
+    port = parsed.port or (443 if is_https else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    conn_cls = http.client.HTTPSConnection if is_https else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=min(10.0, max(1.0, float(timeout))))
+    deadline = time.monotonic() + float(timeout)
+    try:
+        conn.connect()
+        if cancel_event.is_set():
+            raise RequestCancelled("Request cancelled after connect")
+        if conn.sock is not None:
+            conn.sock.settimeout(float(timeout))
+        conn.request(
+            "POST",
+            path,
+            body=data,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(data)),
+            },
+        )
+        # Poll socket readiness so cancel_event aborts promptly (closing TCP triggers upstream cancel)
+        while conn.sock is not None:
+            if cancel_event.is_set():
+                raise RequestCancelled("Request cancelled while awaiting response")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("timed out waiting for HTTP response")
+            readable, _, _ = select.select([conn.sock], [], [], min(0.25, remaining))
+            if readable:
+                break
+        resp = conn.getresponse()
+        chunks = []
+        while True:
+            if cancel_event.is_set():
+                raise RequestCancelled("Request cancelled while reading response")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(
+                url, resp.status, resp.reason, resp.headers, None
+            )
+        backend = resp.getheader("X-LLM-Backend", "?")
+        model = resp.getheader("X-LLM-Model", "?")
+        body = json.loads(raw.decode("utf-8"))
         return body, backend, model
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def pid_alive(pid):

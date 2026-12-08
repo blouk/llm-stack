@@ -2,11 +2,13 @@
 
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
 import types
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 import router
@@ -172,6 +174,136 @@ class TestSmartRouting(unittest.TestCase):
             self.assertLess(elapsed, 0.5)
         finally:
             router._in_flight.clear()
+
+    def test_wait_upstream_or_client_disconnect_detects_eof_and_upstream_ready(self):
+        c1, c2 = socket.socketpair()
+        u1, u2 = socket.socketpair()
+        try:
+            # Closing peer end of client socket triggers immediate False
+            c2.close()
+            t0 = time.monotonic()
+            ready = router._wait_upstream_or_client_disconnect(c1, u1, timeout_s=5.0)
+            self.assertFalse(ready)
+            self.assertLess(time.monotonic() - t0, 0.5)
+        finally:
+            c1.close()
+            u1.close()
+            u2.close()
+
+        c1, c2 = socket.socketpair()
+        u1, u2 = socket.socketpair()
+        try:
+            # Writing data on upstream triggers immediate True
+            u2.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            ready = router._wait_upstream_or_client_disconnect(c1, u1, timeout_s=5.0)
+            self.assertTrue(ready)
+        finally:
+            c1.close()
+            c2.close()
+            u1.close()
+            u2.close()
+
+    def test_direct_request_does_not_pollute_kv_affinity_and_client_abort_releases_slot(self):
+        upstream_aborted = threading.Event()
+        upstream_entered = threading.Event()
+
+        class FakeOllama(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if body.get("model") == "hang-model":
+                    upstream_entered.set()
+                    # Block until client disconnects (router closes upstream socket)
+                    self.connection.settimeout(3.0)
+                    try:
+                        data = self.connection.recv(1)
+                        if data == b"":
+                            upstream_aborted.set()
+                    except OSError:
+                        upstream_aborted.set()
+                    return
+                resp = json.dumps({"message": {"content": "ok"}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
+        up_port = upstream.server_address[1]
+        r_srv = ThreadingHTTPServer(("127.0.0.1", 0), router.RouterHandler)
+        r_port = r_srv.server_address[1]
+        cfg = {
+            "default_backend": "local",
+            "backends": {
+                "local": {"url": f"http://127.0.0.1:{up_port}", "enabled": True, "max_concurrency": 1},
+            },
+            "roles": {
+                "direct-ok": {"backend": "local", "model": "ok-model", "options": {"num_ctx": 8192}},
+                "direct-hang": {"backend": "local", "model": "hang-model", "options": {"num_ctx": 8192}},
+            },
+            "pools": {
+                "auto": {"strategy": "smart", "targets": ["direct-ok"]},
+            },
+        }
+        t_up = threading.Thread(target=upstream.serve_forever, daemon=True)
+        t_r = threading.Thread(target=r_srv.serve_forever, daemon=True)
+        t_up.start()
+        t_r.start()
+        try:
+            with mock.patch.object(router, "load_config", return_value=cfg):
+                import http.client
+
+                # 1. Direct role call should NOT add an entry to _prefix_affinity
+                conn = http.client.HTTPConnection("127.0.0.1", r_port, timeout=5)
+                payload = json.dumps({
+                    "model": "direct-ok",
+                    "messages": [{"role": "user", "content": "Direct one-shot review chunk"}],
+                }).encode("utf-8")
+                conn.request("POST", "/api/chat", body=payload, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(len(router._prefix_affinity), 0)
+
+                # 2. Smart pool call SHOULD record prefix affinity
+                conn = http.client.HTTPConnection("127.0.0.1", r_port, timeout=5)
+                payload2 = json.dumps({
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "Pooled OpenCode chat turn"}],
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=payload2, headers={"Content-Type": "application/json"})
+                resp2 = conn.getresponse()
+                resp2.read()
+                conn.close()
+                self.assertEqual(resp2.status, 200)
+                self.assertEqual(len(router._prefix_affinity), 1)
+
+                # 3. Client disconnecting mid-request must abort upstream, release slot, and NOT mark backend unhealthy
+                conn = http.client.HTTPConnection("127.0.0.1", r_port, timeout=5)
+                payload3 = json.dumps({
+                    "model": "direct-hang",
+                    "messages": [{"role": "user", "content": "Slow chunk to be cancelled"}],
+                }).encode("utf-8")
+                conn.request("POST", "/api/chat", body=payload3, headers={"Content-Type": "application/json"})
+                self.assertTrue(upstream_entered.wait(timeout=2.0))
+                conn.close()  # simulate rescued review worker cancelling request
+                self.assertTrue(upstream_aborted.wait(timeout=2.0))
+                # Wait briefly for router finally block to release slot
+                deadline = time.monotonic() + 1.0
+                while router._in_flight.get("local", 0) != 0 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(router._in_flight.get("local", 0), 0)
+                self.assertNotIn("local", router._unhealthy_until)
+        finally:
+            r_srv.shutdown()
+            r_srv.server_close()
+            upstream.shutdown()
+            upstream.server_close()
 
 
 class TestOpenCodeSevenAgentIntegration(unittest.TestCase):

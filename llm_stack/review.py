@@ -2,6 +2,7 @@
 
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import inspect
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import time
 
 from .core import (
     RUN_DIR,
+    RequestCancelled,
     ensure_dirs,
     http_get_json,
     http_is_up,
@@ -146,16 +148,24 @@ def _discover_reviewers(cfg, explicit_roles=None, deep=False):
             continue
 
         # 2. Best role configured for this machine whose model is installed
+        auto_targets = set(((cfg.get("pools") or {}).get("auto") or {}).get("targets") or [])
         node_roles = [
             (rname, rinfo)
             for rname, rinfo in roles.items()
             if rinfo.get("backend") == bname and rinfo.get("model") in installed
         ]
         if node_roles:
-            best_rname, best_rinfo = max(
-                node_roles,
-                key=lambda item: _model_review_score(item[1]["model"], item[0], deep=deep),
-            )
+            def _role_rank(item):
+                rname, rinfo = item
+                score = _model_review_score(rinfo["model"], rname, deep=deep)
+                # Prefer auto-configured / Zero-Swap resident roles on ties (e.g. lou-coder over legacy lou-7b)
+                if rname in auto_targets:
+                    score += 0.2
+                elif rinfo.get("tier"):
+                    score += 0.1
+                return score
+
+            best_rname, best_rinfo = max(node_roles, key=_role_rank)
             ctx = int(best_rinfo.get("options", {}).get("num_ctx", 8192))
             reviewers.append(
                 {"node": bname, "target": best_rname, "model": best_rinfo["model"], "ctx": ctx}
@@ -984,6 +994,61 @@ def _synthesize_findings(cfg, synth_rev, findings_blocks, omitted_rule, ground_t
     )
 
 
+_BANNED_PRINT_LOGGING_RE = re.compile(
+    r"(?:using\s+`?print(?:\(\))?`?.*logging\s+module|replace\s+`?print\b.*logging\.(?:error|warning|info|debug))",
+    re.IGNORECASE,
+)
+_BULLET_LINE_REF_RE = re.compile(r"^\s*[-*]\s+\*\*([^*]+)\*\*\s*\(Lines?\s+(\d+)")
+
+
+def _filter_review_noise(report, items):
+    """Deterministically drop review bullets that violate explicit rules (out-of-range lines, print-vs-logging nitpicks)."""
+    if not report or not report.strip():
+        return report
+    line_counts = {}
+    for name, numbered in items:
+        count = len(numbered.splitlines())
+        line_counts[name] = count
+        line_counts[os.path.basename(name)] = count
+
+    kept_lines = []
+    saw_bullet = False
+    kept_bullet = False
+    for line in report.splitlines():
+        is_bullet = bool(re.match(r"^\s*[-*]\s+", line))
+        if is_bullet:
+            saw_bullet = True
+            if _BANNED_PRINT_LOGGING_RE.search(line):
+                continue
+            m_ref = _BULLET_LINE_REF_RE.match(line)
+            if m_ref:
+                fname = m_ref.group(1).strip()
+                lineno = int(m_ref.group(2))
+                max_ln = line_counts.get(fname) or line_counts.get(os.path.basename(fname))
+                if max_ln is not None and (lineno < 1 or lineno > max_ln):
+                    continue
+            kept_bullet = True
+        kept_lines.append(line)
+
+    if saw_bullet and not kept_bullet:
+        return "No concrete bugs were found."
+    return "\n".join(kept_lines).strip()
+
+
+def _post_json_cancellable(url, payload, timeout, cancel_event=None):
+    """Call http_post_json, passing cancel_event when supported by the callable (mock-safe)."""
+    if cancel_event is not None:
+        try:
+            params = inspect.signature(http_post_json).parameters
+            if "cancel_event" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return http_post_json(url, payload, timeout=timeout, cancel_event=cancel_event)
+        except (TypeError, ValueError):
+            pass
+    return http_post_json(url, payload, timeout=timeout)
+
+
 def cmd_review(args):
     items = _collect_review_items(args)
 
@@ -1104,7 +1169,7 @@ def cmd_review(args):
             "- Format every finding strictly as: `- **<exact_filename>** (Line N): [CRITICAL|IMPORTANT|SUGGESTION] <issue> — <fix>`."
         )
 
-    def _run_one(rev, lens_title, sys_prompt, chunk_text, chunk_label="", chunk_idx=0):
+    def _run_one(rev, lens_title, sys_prompt, chunk_text, chunk_label="", chunk_idx=0, cancel_event=None):
         t0 = time.time()
         opts = {"temperature": 0.1}
         if args.max_tokens is not None:
@@ -1120,10 +1185,11 @@ def cmd_review(args):
         }
         if not args.think:
             payload["think"] = False
-        body, backend, model = http_post_json(
+        body, backend, model = _post_json_cancellable(
             f"{rurl}/api/chat",
             payload,
             timeout=600.0 if args.deep else 240.0,
+            cancel_event=cancel_event,
         )
         wall = time.time() - t0
         eval_c = body.get("eval_count", 0)
@@ -1170,23 +1236,34 @@ def cmd_review(args):
             print(f"  - {rev['node']:10s} | {rev['target']:16s} ({rev['model']}, ctx={rev['ctx']}) -> {lens_title}")
         print("\nRunning reviews in parallel...", flush=True)
 
-        with ThreadPoolExecutor(max_workers=n) as pool:
-            fut_map = {
-                pool.submit(_run_one, rev, lt, sp, single_chunk["text"], single_chunk["label"], idx): (rev, lt)
-                for idx, (rev, lt, sp) in enumerate(tasks)
-            }
-            for fut in as_completed(fut_map):
-                rev, lt = fut_map[fut]
-                try:
-                    res = fut.result()
-                    results.append(res)
-                    print(
-                        f"  [OK] {res['node']:10s} ({res['target']}) | {res['lens']} | "
-                        f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
-                        flush=True,
-                    )
-                except Exception as exc:
-                    print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
+        global_cancel = threading.Event()
+        try:
+            with ThreadPoolExecutor(max_workers=n) as pool:
+                fut_map = {
+                    pool.submit(
+                        _run_one, rev, lt, sp, single_chunk["text"], single_chunk["label"], idx, global_cancel
+                    ): (rev, lt)
+                    for idx, (rev, lt, sp) in enumerate(tasks)
+                }
+                for fut in as_completed(fut_map):
+                    rev, lt = fut_map[fut]
+                    try:
+                        res = fut.result()
+                        results.append(res)
+                        print(
+                            f"  [OK] {res['node']:10s} ({res['target']}) | {res['lens']} | "
+                            f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
+                            flush=True,
+                        )
+                    except RequestCancelled:
+                        pass
+                    except Exception as exc:
+                        print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
+        except KeyboardInterrupt:
+            global_cancel.set()
+            raise
+        finally:
+            global_cancel.set()
         results.sort(key=lambda r: r["chunk_idx"])
     else:
         for rev in reviewers:
@@ -1213,15 +1290,22 @@ def cmd_review(args):
         hedge_min = 30.0 if args.deep else 12.0
         hedge_max = 90.0 if args.deep else 45.0
 
+        def _cancel_all_in_flight():
+            for infl in in_flight.values():
+                for ev in infl.get("cancels", ()):
+                    ev.set()
+
         def _worker(rev):
             my_node = rev["node"]
             while True:
                 job = None
                 rescued_from = None
+                my_cancel = None
                 with cond:
                     while True:
                         if stop_flag[0] or len(results_by_idx) >= total_chunks:
                             stop_flag[0] = True
+                            _cancel_all_in_flight()
                             active_threads[0] -= 1
                             cond.notify_all()
                             return
@@ -1234,11 +1318,13 @@ def cmd_review(args):
                                 break
                         if pick_pos is not None:
                             job = pending.pop(pick_pos)
+                            my_cancel = threading.Event()
                             in_flight[job["idx"]] = {
                                 "job": job,
                                 "node": my_node,
                                 "started": time.monotonic(),
                                 "hedged": False,
+                                "cancels": [my_cancel],
                             }
                             break
 
@@ -1274,6 +1360,8 @@ def cmd_review(args):
                             if oldest_idx is not None:
                                 info = in_flight[oldest_idx]
                                 info["hedged"] = True
+                                my_cancel = threading.Event()
+                                info["cancels"].append(my_cancel)
                                 job = info["job"]
                                 rescued_from = info["node"]
                                 break
@@ -1283,19 +1371,27 @@ def cmd_review(args):
 
                 ch = job["chunk"]
                 try:
-                    res = _run_one(rev, ch["label"], sys_prompt, ch["text"], ch["label"], job["idx"])
+                    res = _run_one(
+                        rev, ch["label"], sys_prompt, ch["text"], ch["label"], job["idx"], cancel_event=my_cancel
+                    )
                     first_to_finish = False
                     done_n = 0
                     with cond:
                         if job["idx"] not in results_by_idx:
                             first_to_finish = True
                             results_by_idx[job["idx"]] = res
-                            in_flight.pop(job["idx"], None)
+                            infl = in_flight.pop(job["idx"], None)
+                            if infl:
+                                # Immediately cancel any superseded/hedged worker still running this chunk
+                                for ev in infl.get("cancels", ()):
+                                    if ev is not my_cancel:
+                                        ev.set()
                             completed_walls.append(res["wall"])
                             completed_by_node[my_node] = completed_by_node.get(my_node, 0) + 1
                             done_n = len(results_by_idx)
                             if done_n >= total_chunks:
                                 stop_flag[0] = True
+                                _cancel_all_in_flight()
                             cond.notify_all()
                     if first_to_finish:
                         tag = f" [rescued from {rescued_from}]" if rescued_from else ""
@@ -1309,7 +1405,12 @@ def cmd_review(args):
                     stale = False
                     retire_worker = False
                     with cond:
-                        if job["idx"] in results_by_idx or stop_flag[0]:
+                        if (
+                            isinstance(exc, RequestCancelled)
+                            or (my_cancel is not None and my_cancel.is_set())
+                            or job["idx"] in results_by_idx
+                            or stop_flag[0]
+                        ):
                             stale = True
                         else:
                             if not rescued_from:
@@ -1343,11 +1444,27 @@ def cmd_review(args):
         for t in threads:
             t.start()
 
-        with cond:
-            while len(results_by_idx) < total_chunks and active_threads[0] > 0:
-                cond.wait(timeout=0.5)
-            stop_flag[0] = True
-            cond.notify_all()
+        try:
+            with cond:
+                while len(results_by_idx) < total_chunks and active_threads[0] > 0:
+                    cond.wait(timeout=0.5)
+                stop_flag[0] = True
+                _cancel_all_in_flight()
+                cond.notify_all()
+        except KeyboardInterrupt:
+            with cond:
+                stop_flag[0] = True
+                _cancel_all_in_flight()
+                cond.notify_all()
+            raise
+
+        # Give cancelled workers a brief bounded window to close their sockets cleanly
+        join_deadline = time.monotonic() + 0.5
+        for t in threads:
+            rem = join_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            t.join(timeout=rem)
 
         results = [results_by_idx[i] for i in sorted(results_by_idx)]
 
@@ -1412,6 +1529,7 @@ def cmd_review(args):
             ground_truth=ground_truth,
             stream_final=True,
         )
+        final_report = _filter_review_noise(final_report, items)
 
     if final_report:
         ensure_dirs()

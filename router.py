@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -794,6 +795,52 @@ def resolve_candidates(cfg, requested_model, req_info=None):
     return ordered, pool_name, err
 
 
+def _wait_upstream_or_client_disconnect(client_sock, upstream_sock, timeout_s):
+    """
+    Wait until upstream_sock becomes readable (response headers ready) or client_sock closes.
+    Returns True when upstream is ready to read, False if the client disconnected early.
+    Raises socket.timeout if timeout_s elapses before upstream responds.
+    """
+    if upstream_sock is None:
+        return True
+    try:
+        up_fd = upstream_sock.fileno()
+    except Exception:
+        return True
+    if not isinstance(up_fd, int) or up_fd < 0:
+        return True
+
+    watch_client = False
+    if client_sock is not None:
+        try:
+            cl_fd = client_sock.fileno()
+            watch_client = isinstance(cl_fd, int) and cl_fd >= 0
+        except Exception:
+            watch_client = False
+
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("timed out waiting for upstream response")
+        rlist = [upstream_sock, client_sock] if watch_client else [upstream_sock]
+        try:
+            readable, _, _ = select.select(rlist, [], [], min(0.5, remaining))
+        except (ValueError, TypeError, OSError):
+            return True
+        if upstream_sock in readable:
+            return True
+        if watch_client and client_sock in readable:
+            try:
+                peek = client_sock.recv(1, socket.MSG_PEEK)
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                return False
+            if peek == b"":
+                return False
+            # Unexpected pipelined request bytes: stop monitoring client_sock
+            watch_client = False
+
+
 class RouterHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1163,6 +1210,16 @@ class RouterHandler(BaseHTTPRequestHandler):
                     conn.sock.settimeout(READ_TIMEOUT)
 
                 conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
+                if not _wait_upstream_or_client_disconnect(self.connection, conn.sock, READ_TIMEOUT):
+                    self.close_connection = True
+                    self.log_message(
+                        "client disconnected during %s -> %s:%s (aborted after %.2fs)",
+                        path,
+                        bname,
+                        real_model,
+                        time.monotonic() - t_req,
+                    )
+                    return
                 resp = conn.getresponse()
                 ttft_s = time.monotonic() - t_req
 
@@ -1231,7 +1288,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 if resp.status < 400:
                     binfo = (cfg.get("backends") or {}).get(bname) or {}
                     _record_vram_warm(bname, real_model, vram_constrained=binfo.get("vram_constrained", True) is not False)
-                    if req_info.get("prefix_hash"):
+                    if pool_name and req_info.get("prefix_hash"):
                         _record_prefix_affinity(req_info["prefix_hash"], bname, real_model)
                 _record_metric(
                     bname,
@@ -1258,7 +1315,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                     total_s,
                 )
                 return
-            except BrokenPipeError:
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
                 return
             except Exception as exc:
                 if headers_sent:
