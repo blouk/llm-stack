@@ -21,7 +21,7 @@ from .core import (
     load_config,
     router_url,
 )
-from .nodes import _resolve_target_meta
+from .nodes import _resolve_target_meta, ensure_router_running
 from .chat import stream_chat
 
 # --- DYNAMIC MULTI-MACHINE PARALLEL CODE REVIEW ---
@@ -623,8 +623,75 @@ def _run_static_analysis(items):
     return by_file
 
 
+def _try_resolve_git_target(target):
+    """If target is a git range, branch, or commit ref, return (label, patch_text); else None."""
+    if ".." in target:
+        proc = subprocess.run(["git", "diff", target], capture_output=True, text=True)
+        if proc.returncode == 0:
+            return f"git diff {target}", proc.stdout.strip()
+        return None
+
+    # Check if target is a local or origin branch name
+    is_branch = False
+    for ref_prefix in (f"refs/heads/{target}", f"refs/remotes/origin/{target}"):
+        chk = subprocess.run(["git", "show-ref", "--verify", "--quiet", ref_prefix])
+        if chk.returncode == 0:
+            is_branch = True
+            break
+
+    if is_branch:
+        proc = subprocess.run(["git", "diff", f"{target}...HEAD"], capture_output=True, text=True)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return f"git diff {target}...HEAD", proc.stdout.strip()
+        # Branch points at HEAD (e.g. `llm-stack review main` while on main): fall back to latest commit
+        show = subprocess.run(["git", "show", "--patch", "--format=", target], capture_output=True, text=True)
+        if show.returncode == 0 and show.stdout.strip():
+            return f"git commit {target}", show.stdout.strip()
+        return None
+
+    # Check if target is a commit/tag ref (e.g. HEAD~1, 0926d8f)
+    rev_chk = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{target}^{{commit}}"], capture_output=True, text=True)
+    if rev_chk.returncode == 0:
+        show = subprocess.run(["git", "show", "--patch", "--format=", target], capture_output=True, text=True)
+        if show.returncode == 0 and show.stdout.strip():
+            return f"git commit {target}", show.stdout.strip()
+    return None
+
+
+def _auto_detect_git_review():
+    """Zero-arg default for `llm-stack review`: working diff -> staged diff -> branch diff -> HEAD commit."""
+    probe = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
+        return None
+
+    # 1. Working tree or staged changes
+    for cmd_args, label in ((["git", "diff"], "git diff"), (["git", "diff", "--cached"], "git diff (staged)")):
+        proc = subprocess.run(cmd_args, capture_output=True, text=True)
+        if proc.returncode == 0 and proc.stdout.strip():
+            print(f"[auto] Reviewing uncommitted changes ({label})")
+            return label, proc.stdout.strip()
+
+    # 2. Feature branch diff against main/master
+    cur_branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+    for base in ("main", "master"):
+        if cur_branch and cur_branch != base:
+            chk = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{base}"])
+            if chk.returncode == 0:
+                proc = subprocess.run(["git", "diff", f"{base}...HEAD"], capture_output=True, text=True)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    print(f"[auto] Reviewing branch diff ({base}...HEAD)")
+                    return f"git diff {base}...HEAD", proc.stdout.strip()
+
+    # 3. Latest commit patch
+    show = subprocess.run(["git", "show", "--patch", "--format=", "HEAD"], capture_output=True, text=True)
+    if show.returncode == 0 and show.stdout.strip():
+        print("[auto] Clean working tree; reviewing latest commit (HEAD)")
+        return "git commit HEAD", show.stdout.strip()
+    return None
+
+
 def _collect_review_items(args):
-    """Collect prioritized (label, numbered_text) items from --diff, --branch, --commit, stdin, files, and dirs."""
+    """Collect prioritized (label, numbered_text) items from auto-git, flags, git refs, stdin, files, and dirs."""
     items = []
     if args.diff:
         proc = subprocess.run(["git", "diff"], capture_output=True, text=True)
@@ -695,12 +762,25 @@ def _collect_review_items(args):
             )
             items.append((target, numbered))
         else:
-            print(f"Error: path not found '{target}'.")
-            sys.exit(1)
+            git_hit = _try_resolve_git_target(target)
+            if git_hit is not None:
+                lbl, patch_txt = git_hit
+                if not patch_txt:
+                    print(f"Error: git target '{target}' produced an empty diff.")
+                    sys.exit(1)
+                print(f"[auto] Resolved '{target}' as {lbl}")
+                items.append((lbl, patch_txt))
+            else:
+                print(f"Error: path or git ref not found '{target}'.")
+                sys.exit(1)
 
     if not items:
-        print("Usage: llm-stack review <file_or_dir...> | --diff | -")
-        sys.exit(1)
+        auto_hit = _auto_detect_git_review()
+        if auto_hit is not None:
+            items.append(auto_hit)
+        else:
+            print("Usage: llm-stack review [file|dir|branch|commit|-] [--fast|--deep]")
+            sys.exit(1)
 
     return items
 
@@ -930,13 +1010,18 @@ def cmd_review(args):
     cfg = load_config()
     rurl = router_url(cfg)
     if not http_is_up(f"{rurl}/health"):
-        print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
-        sys.exit(1)
+        if not ensure_router_running(cfg):
+            print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
+            sys.exit(1)
 
     reviewers = _discover_reviewers(cfg, args.roles, deep=args.deep)
     if not reviewers:
         print("Error: no reachable machine available for review.")
         sys.exit(1)
+    if getattr(args, "fast", False) and not args.roles and len(reviewers) > 1:
+        default_b = cfg.get("default_backend", "local")
+        fast_pick = next((r for r in reviewers if r["node"] == default_b), reviewers[0])
+        reviewers = [fast_pick]
 
     chunk_chars = _compute_chunk_budget(
         reviewers,

@@ -18,6 +18,7 @@ from .core import (
     load_config,
     router_url,
 )
+from .nodes import ensure_router_running
 from .review import _discover_reviewers, _iter_directory_files
 
 # --- SAFE SEARCH/REPLACE FIX WORKFLOW ---
@@ -310,8 +311,9 @@ def cmd_fix(args):
     cfg = load_config()
     rurl = router_url(cfg)
     if not http_is_up(f"{rurl}/health"):
-        print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
-        sys.exit(1)
+        if not ensure_router_running(cfg):
+            print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
+            sys.exit(1)
 
     from_file = args.from_file
     raw_targets = list(args.files)

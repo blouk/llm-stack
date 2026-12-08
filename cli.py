@@ -56,21 +56,22 @@ def build_parser():
     p_test = sub.add_parser("test", help="Run timed tok/s benchmarks through the unified router")
     p_test.add_argument("roles", nargs="*")
 
-    p_ask = sub.add_parser("ask", help="Query a role or <node>/<model> directly")
-    p_ask.add_argument("role")
-    p_ask.add_argument("prompt", nargs="+")
+    p_ask = sub.add_parser("ask", help="Ask a prompt (optionally prefixed with a role, pool, or <node>/<model>)")
+    p_ask.add_argument("prompt", nargs="*", help="[role|pool] <prompt...> (defaults to auto-agent; also reads piped stdin)")
 
     p_del = sub.add_parser("delegate", help="Multi-agent demo (architect-14b -> code-fast)")
     p_del.add_argument("task", nargs="+")
 
     p_rev = sub.add_parser(
         "review",
-        help="Dynamic parallel code review across all online nodes + merged synthesis",
+        help="Smart parallel multi-GPU code review (auto-detects diff/branch/commit/files)",
     )
-    p_rev.add_argument("files", nargs="*", help="File(s) or directory(ies) to review (or '-' for stdin)")
-    p_rev.add_argument("--diff", action="store_true", help="Review current git diff")
-    p_rev.add_argument("--branch", help="Review git diff against a base branch/ref (git diff <ref>...HEAD)")
-    p_rev.add_argument("--commit", help="Review a specific git commit patch (git show <rev>)")
+    p_rev.add_argument("files", nargs="*", help="File(s), dir(s), git branch/commit/range, or '-' for stdin (omit for auto-git)")
+    p_rev.add_argument("--fast", action="store_true", help="Fast single-GPU review on primary node")
+    p_rev.add_argument("--deep", action="store_true", help="Prefer larger models (14B+/30B MoE) even if slower")
+    p_rev.add_argument("--diff", action="store_true", help="Force reviewing current uncommitted git diff")
+    p_rev.add_argument("--branch", help="Force git diff against a base branch/ref (git diff <ref>...HEAD)")
+    p_rev.add_argument("--commit", help="Force reviewing a specific git commit patch (git show <rev>)")
     p_rev.add_argument("--ext", nargs="+", help="Filter directory files by extension (e.g. --ext py sh)")
     p_rev.add_argument(
         "--synth-role",
@@ -102,7 +103,6 @@ def build_parser():
     )
     p_rev.add_argument("--list-files", action="store_true", help="Preview matched files and chunk plan without calling models")
     p_rev.add_argument("--roles", nargs="+", help="Force specific roles or <node>/<model> targets")
-    p_rev.add_argument("--deep", action="store_true", help="Prefer larger models (14B+) even if slower")
     p_rev.add_argument("--max-tokens", type=int, default=None, help="Optional max output tokens per review (default: unlimited)")
     p_rev.add_argument("--focus", default="", help="Extra review instructions or focus area")
     p_rev.add_argument("--raw", action="store_true", help="Also print each node's raw review")
@@ -264,7 +264,7 @@ def main():
     elif args.cmd == "test":
         cmd_test(args.roles)
     elif args.cmd == "ask":
-        cmd_ask(args.role, args.prompt)
+        cmd_ask(args.prompt)
     elif args.cmd == "delegate":
         cmd_delegate(args.task)
     elif args.cmd == "review":

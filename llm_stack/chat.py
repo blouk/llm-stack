@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 
 from .core import http_get_json, http_is_up, http_post_json, is_enabled, load_config, router_url
+from .nodes import ensure_router_running
 
 # --- BENCHMARK / CHAT / DELEGATE ---
 
@@ -125,13 +126,77 @@ def cmd_warmup(roles):
             print(f"  ERROR on {role}: {exc}")
 
 
-def cmd_ask(role, prompt_parts):
+def _is_known_target(cfg, token):
+    if not token:
+        return False
+    if token in cfg.get("roles", {}) or token in cfg.get("pools", {}):
+        return True
+    if "/" in token:
+        prefix = token.split("/", 1)[0]
+        if prefix in cfg.get("backends", {}):
+            return True
+    return False
+
+
+def _pick_default_ask_target(cfg):
+    pools = cfg.get("pools", {})
+    roles = cfg.get("roles", {})
+    for candidate in ("auto-agent", "chat-general", "auto-code", "code-fast"):
+        if candidate in pools or candidate in roles:
+            return candidate
+    if pools:
+        return next(iter(pools))
+    if roles:
+        return next(iter(roles))
+    return "code-fast"
+
+
+def resolve_ask_args(cfg, tokens):
+    """Resolve optional leading role/pool/<node>/<model> in `llm-stack ask [target] <prompt...>`."""
+    if not tokens:
+        return _pick_default_ask_target(cfg), ""
+    if len(tokens) >= 2 and _is_known_target(cfg, tokens[0]):
+        return tokens[0], " ".join(tokens[1:])
+    return _pick_default_ask_target(cfg), " ".join(tokens)
+
+
+def cmd_ask(role_or_tokens, prompt_parts=None):
     cfg = load_config()
-    stream_chat(cfg, role, [{"role": "user", "content": " ".join(prompt_parts)}])
+    if prompt_parts is None:
+        tokens = list(role_or_tokens) if isinstance(role_or_tokens, (list, tuple)) else [str(role_or_tokens)]
+        role, prompt = resolve_ask_args(cfg, tokens)
+    else:
+        role = role_or_tokens
+        prompt = " ".join(prompt_parts)
+
+    stdin_txt = ""
+    if not sys.stdin.isatty():
+        try:
+            stdin_txt = sys.stdin.read().strip()
+        except Exception:
+            stdin_txt = ""
+
+    if stdin_txt:
+        full_prompt = f"{prompt}\n\n```\n{stdin_txt}\n```" if prompt else stdin_txt
+    else:
+        full_prompt = prompt
+
+    if not full_prompt.strip():
+        print("Usage: llm-stack ask [role|pool] <prompt...>  (or pipe stdin)")
+        sys.exit(1)
+
+    if not http_is_up(f"{router_url(cfg)}/health") and not ensure_router_running(cfg):
+        print("Error: could not start llm-stack router.")
+        sys.exit(1)
+
+    stream_chat(cfg, role, [{"role": "user", "content": full_prompt}])
 
 
 def cmd_delegate(task_parts):
     cfg = load_config()
+    if not http_is_up(f"{router_url(cfg)}/health") and not ensure_router_running(cfg):
+        print("Error: could not start llm-stack router.")
+        sys.exit(1)
     task = " ".join(task_parts)
     print("=== STAGE 1: Architect Sub-Agent (architect-14b) ===")
     plan = stream_chat(

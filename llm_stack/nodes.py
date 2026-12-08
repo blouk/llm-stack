@@ -167,6 +167,21 @@ def start_router(cfg):
     return False
 
 
+def ensure_router_running(cfg=None, quiet=False):
+    """Ensure the unified router (and enabled backends) are running, auto-starting if down."""
+    if cfg is None:
+        cfg = load_config()
+    rurl = router_url(cfg)
+    if http_is_up(f"{rurl}/health"):
+        return True
+    if not quiet:
+        print(f"[auto-start] Router not running at {rurl}; starting llm-stack...")
+    for name, binfo in cfg.get("backends", {}).items():
+        if is_enabled(binfo):
+            start_backend(name, binfo)
+    return start_router(cfg)
+
+
 def cmd_start():
     cfg = load_config()
     for name, binfo in cfg.get("backends", {}).items():
