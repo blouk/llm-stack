@@ -210,6 +210,45 @@ def resolve_candidates(cfg, requested_model):
 class RouterHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
+
+    def _read_request_body(self):
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            parts = []
+            while True:
+                size_line = self.rfile.readline(65537)
+                if not size_line:
+                    raise ValueError("Unexpected EOF while reading chunked request body")
+                size_str = size_line.split(b";", 1)[0].strip()
+                chunk_size = int(size_str, 16)
+                if chunk_size < 0:
+                    raise ValueError("Negative chunk size")
+                if chunk_size == 0:
+                    while True:
+                        trailer = self.rfile.readline(65537)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                chunk = self.rfile.read(chunk_size)
+                if len(chunk) < chunk_size:
+                    raise ValueError("Truncated chunked request body")
+                parts.append(chunk)
+                self.rfile.readline(65537)
+            return b"".join(parts) if parts else b"{}"
+
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len.strip() == "":
+            return b"{}"
+        length = int(raw_len.strip())
+        if length < 0:
+            raise ValueError("Negative Content-Length")
+        return self.rfile.read(length) if length > 0 else b"{}"
+
     def log_message(self, fmt, *args):
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         sys.stdout.write(f"[{ts}] {self.address_string()} {fmt % args}\n")
@@ -410,8 +449,11 @@ class RouterHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         cfg = load_config()
         path = urllib.parse.urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            raw_body = self._read_request_body()
+        except ValueError as exc:
+            self._send_json(400, {"error": f"Invalid request body framing: {exc}"})
+            return
 
         try:
             body = json.loads(raw_body.decode("utf-8"))
@@ -464,9 +506,10 @@ class RouterHandler(BaseHTTPRequestHandler):
                 conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
                 resp = conn.getresponse()
 
-                if pool_name and not is_last and resp.status in (500, 502, 503, 504):
+                if pool_name and not is_last and resp.status in (404, 500, 502, 503, 504):
                     resp.read()
-                    _mark_unhealthy(bname)
+                    if resp.status >= 500:
+                        _mark_unhealthy(bname)
                     attempts.append(f"{bname} ({burl}): HTTP {resp.status}")
                     self.log_message(
                         "Pool '%s' failover: %s returned HTTP %s, trying next candidate",

@@ -119,30 +119,68 @@ def pid_alive(pid):
         return False
 
 
-def stop_pidfile(label, pid_filename):
+def _pid_matches_expected(pid, expected_substr):
+    """On Linux, verify /proc/<pid>/cmdline executable matches the expected process to guard against PID reuse."""
+    if not expected_substr:
+        return True
+    cmdline_path = f"/proc/{pid}/cmdline"
+    try:
+        with open(cmdline_path, "rb") as f:
+            raw = f.read()
+        parts = [p.decode("utf-8", errors="replace").lower() for p in raw.split(b"\x00") if p]
+        if not parts:
+            return True
+        target = expected_substr.lower()
+        # Check executable (argv[0]) and script path (argv[1], e.g. python3 router.py), not arbitrary later args
+        head = parts[:2] if len(parts) > 1 and not parts[1].startswith("-") else parts[:1]
+        return any(target in tok for tok in head)
+    except OSError:
+        # Non-Linux or unreadable /proc entry: do not block stopping
+        return True
+
+
+def _infer_expected_process(pid_filename):
+    if pid_filename.startswith("ollama-"):
+        return "ollama"
+    if pid_filename.startswith("tunnel-"):
+        return "ssh"
+    if pid_filename == "router.pid":
+        return "router.py"
+    return None
+
+
+def stop_pidfile(label, pid_filename, expected_substr=None):
     path = os.path.join(RUN_DIR, pid_filename)
     if not os.path.exists(path):
         return False
     try:
-        pid = int(open(path, "r", encoding="utf-8").read().strip())
+        with open(path, "r", encoding="utf-8") as pf:
+            pid = int(pf.read().strip())
     except Exception:
-        os.remove(path)
-        return False
-
-    stopped = False
-    if pid_alive(pid):
         try:
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(10):
-                if not pid_alive(pid):
-                    break
-                time.sleep(0.2)
-            if pid_alive(pid):
-                os.kill(pid, signal.SIGKILL)
-            stopped = True
-            print(f"[{label}] Stopped (PID {pid})")
+            os.remove(path)
         except OSError:
             pass
+        return False
+
+    expected = expected_substr if expected_substr is not None else _infer_expected_process(pid_filename)
+    stopped = False
+    if pid_alive(pid):
+        if not _pid_matches_expected(pid, expected):
+            print(f"[{label}] Stale PID {pid} belongs to an unrelated process; removing pidfile only")
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(10):
+                    if not pid_alive(pid):
+                        break
+                    time.sleep(0.2)
+                if pid_alive(pid) and _pid_matches_expected(pid, expected):
+                    os.kill(pid, signal.SIGKILL)
+                stopped = True
+                print(f"[{label}] Stopped (PID {pid})")
+            except OSError:
+                pass
     try:
         os.remove(path)
     except OSError:
@@ -269,8 +307,6 @@ def stop_backend(name, binfo):
     btype = binfo.get("type", "http")
     if btype == "local":
         stop_pidfile(name, f"ollama-{name}.pid")
-        if name == "local":
-            stop_pidfile(name, "ollama-local.pid")
     elif btype == "ssh":
         stopped = stop_pidfile(name, f"tunnel-{name}.pid")
         if not stopped and binfo.get("local_port"):
@@ -2785,7 +2821,10 @@ def cmd_fix(args):
                 file_guidance = filtered_text
                 if args.instruction:
                     file_guidance = f"{file_guidance}\n\nAdditional user instruction:\n{args.instruction}"
-            elif len(target_files) > 1 and not args.instruction:
+            elif not args.instruction and (
+                len(target_files) > 1
+                or re.search(r"\bno concrete bugs (?:were )?found\b", guidance_body, re.IGNORECASE)
+            ):
                 print(f"\n[skip] {rel_display} (no review findings targeting this file)")
                 continue
 
