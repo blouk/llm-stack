@@ -1,0 +1,21 @@
+updates:
+  dependency-resolution:
+    enabled: true
+    frequency: daily
+  is-dependency:
+    enabled: true
+    frequency: daily
+  package-locks:
+    enabled: true
+    frequency: daily
+
+pr-branch: security-updates
+
+allow-unknown-dependencies: true
+
+ignore-versions:
+  - "^0.0.0"
+
+checkov:
+  enabled: true
+  frequency: weekly
