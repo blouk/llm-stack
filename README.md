@@ -29,6 +29,7 @@ cp config.example.json config.json   # edit manually, or use `llm-stack node add
 ```bash
 llm-stack start          # Start local Ollama + enabled SSH tunnels + unified router (:11400)
 llm-stack status         # Show node status, installed models, VRAM allocation, and roles
+llm-stack stats          # Show live router metrics (EMA TTFT/latency, errors, recent routed requests)
 llm-stack test           # Run tok/s benchmarks across active machines via the router
 llm-stack warmup         # Preload default (or specified) roles into GPU memory
 llm-stack stop           # Stop router, all managed SSH tunnels, and local Ollama
@@ -72,10 +73,20 @@ llm-stack pool add auto-code code-fast lou-7b --strategy least-busy
 # Failover: always prefers the first healthy target, falls back seamlessly if unreachable
 llm-stack pool add auto-fast lou-fast chat-general --strategy failover
 
+# Fastest: prefers idle backends with the lowest observed EMA latency
+llm-stack pool add auto-fast-smart code-fast lou-7b --strategy fastest
+
 # Round-robin: distributes requests evenly across healthy targets
 llm-stack pool add auto-rr code-fast lou-7b --strategy round-robin
 
 llm-stack pool remove auto-rr
+```
+
+### Manage models & baked context lengths (for `/v1` OpenAI clients)
+```bash
+llm-stack model list                                # List installed models and baked num_ctx per online node
+llm-stack model sync-ctx --dry-run                  # Preview baked num_ctx variants for configured roles
+llm-stack model sync-ctx --update-config            # Create baked variants via /api/create and update config.json
 ```
 
 ### OpenCode integration (WSL & SSH)
@@ -111,7 +122,11 @@ llm-stack review ~/git/llm-stack --list-files    # preview matched files and chu
 llm-stack review cli.py --chunk-size 16000       # tune per-chunk budget (default: auto from num_ctx)
 llm-stack review . --max-chunks 0                # lift the default 24-chunk safety cap
 llm-stack review router.py --deep                # prefer larger models (14B+)
+llm-stack review . --synth-role nwi-glm          # scan chunks fast on 7B, synthesize with a stronger model
 llm-stack review --diff --focus "concurrency and error handling"
+llm-stack review --branch main                   # review diff against a base branch (git diff main...HEAD)
+llm-stack review --commit HEAD~1                 # review a specific commit patch
+llm-stack review router.py --no-static           # skip static analysis pre-pass (ast/ruff/shellcheck/json)
 llm-stack review router.py --raw                 # also print each machine's raw review
 llm-stack review router.py --roles code-fast lou-7b
 
@@ -132,3 +147,10 @@ llm-stack delegate "Create a FastAPI todo list API backed by SQLite"
 - **OpenAI-compatible base URL**: `http://127.0.0.1:11400/v1` (API key: any non-empty string, e.g. `local`)
 - **Native Ollama base URL**: `http://127.0.0.1:11400`
 - **Model names**: any configured pool (`auto-agent`, `auto-code`, …), role (`code-fast`, `architect-14b`, …), or `<node>/<model>`.
+- **Router observability**: `GET /health` and `GET /stats` expose live backend latency metrics, cooldowns, and recent routed requests.
+
+## Running unit tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```

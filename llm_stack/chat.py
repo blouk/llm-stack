@@ -1,0 +1,163 @@
+"""Streaming chat, warmup, benchmark, ask, and delegate workflows."""
+
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from .core import http_get_json, http_is_up, http_post_json, is_enabled, load_config, router_url
+
+# --- BENCHMARK / CHAT / DELEGATE ---
+
+def stream_chat(cfg, role, messages, think=None):
+    rurl = router_url(cfg)
+    payload = {"model": role, "messages": messages, "stream": True}
+    if think is not None:
+        payload["think"] = think
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{rurl}/api/chat",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    full_text = []
+    stats = {}
+    with urllib.request.urlopen(req, timeout=600.0) as r:
+        backend = r.headers.get("X-LLM-Backend", "?")
+        model = r.headers.get("X-LLM-Model", "?")
+        print(f"\033[2m[{role} -> {backend}:{model}]\033[0m", flush=True)
+        for line in r:
+            if not line.strip():
+                continue
+            chunk = json.loads(line.decode("utf-8"))
+            content = chunk.get("message", {}).get("content", "")
+            if content:
+                sys.stdout.write(content)
+                sys.stdout.flush()
+                full_text.append(content)
+            if chunk.get("done"):
+                stats = chunk
+        print()
+    eval_count = stats.get("eval_count", 0)
+    eval_ns = stats.get("eval_duration", 0)
+    if eval_count and eval_ns:
+        tps = eval_count / (eval_ns / 1e9)
+        print(f"\033[2m({eval_count} tokens @ {tps:.1f} tok/s)\033[0m")
+    return "".join(full_text)
+
+
+def cmd_test(target_roles):
+    cfg = load_config()
+    rurl = router_url(cfg)
+    backends = cfg.get("backends", {})
+    roles = cfg.get("roles", {})
+
+    if not target_roles:
+        defaults = [
+            r
+            for r in ("code-fast", "lou-fast", "architect-14b")
+            if r in roles and is_enabled(backends.get(roles[r]["backend"], {}))
+        ]
+        seen_backends = {roles[r]["backend"] for r in defaults}
+        for rname, rinfo in roles.items():
+            b = rinfo["backend"]
+            if b not in seen_backends and b in backends and is_enabled(backends[b]):
+                defaults.append(rname)
+                seen_backends.add(b)
+        target_roles = defaults
+
+    prompt = "Answer in exactly 2 short sentences: what is an SSH tunnel?"
+    print(f"=== UNIFIED ROUTER BENCHMARK ({rurl}) ===\n")
+    for role in target_roles:
+        t0 = time.time()
+        try:
+            body, backend, model = http_post_json(
+                f"{rurl}/api/chat",
+                {
+                    "model": role,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                },
+                timeout=240.0,
+            )
+            wall = time.time() - t0
+            eval_c = body.get("eval_count", 0)
+            eval_ns = body.get("eval_duration", 0)
+            load_s = body.get("load_duration", 0) / 1e9
+            tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
+            ans = body.get("message", {}).get("content", "").strip().replace("\n", " ")
+            print(f"[{role}] -> {backend}:{model}")
+            print(f"  Speed    : {tps:.1f} tok/s | Tokens : {eval_c} | Load : {load_s:.1f}s | Total : {wall:.1f}s")
+            print(f"  Response : {ans[:180]}")
+            print()
+        except Exception as exc:
+            print(f"[{role}] ERROR: {exc}\n")
+
+    print("--- VRAM status after benchmark ---")
+    for name, binfo in backends.items():
+        if not is_enabled(binfo):
+            continue
+        ps = http_get_json(f"{binfo['url']}/api/ps")
+        for m in (ps or {}).get("models", []):
+            size_gb = m.get("size", 0) / (1024**3)
+            vram_gb = m.get("size_vram", 0) / (1024**3)
+            pct = (vram_gb / size_gb * 100) if size_gb > 0 else 0
+            print(f"  {name:14s} | {m['name']:30s} | {vram_gb:.1f}/{size_gb:.1f} GB VRAM ({pct:.0f}% GPU)")
+
+
+def cmd_warmup(roles):
+    cfg = load_config()
+    rurl = router_url(cfg)
+    if not roles:
+        roles = [r for r in ("code-fast", "lou-7b") if r in cfg.get("roles", {})]
+    for role in roles:
+        print(f"Preloading '{role}'...", flush=True)
+        try:
+            _, backend, model = http_post_json(
+                f"{rurl}/api/generate",
+                {"model": role, "prompt": "", "stream": False},
+                timeout=180.0,
+            )
+            print(f"  OK -> {backend}:{model} loaded in memory.")
+        except Exception as exc:
+            print(f"  ERROR on {role}: {exc}")
+
+
+def cmd_ask(role, prompt_parts):
+    cfg = load_config()
+    stream_chat(cfg, role, [{"role": "user", "content": " ".join(prompt_parts)}])
+
+
+def cmd_delegate(task_parts):
+    cfg = load_config()
+    task = " ".join(task_parts)
+    print("=== STAGE 1: Architect Sub-Agent (architect-14b) ===")
+    plan = stream_chat(
+        cfg,
+        "architect-14b",
+        [
+            {
+                "role": "system",
+                "content": "You are a concise software architect. Produce a short technical plan (max 5 bullet points) and key edge cases to handle, without writing full code.",
+            },
+            {"role": "user", "content": task},
+        ],
+    )
+    print("\n=== STAGE 2: Fast Coding Agent (code-fast) ===")
+    stream_chat(
+        cfg,
+        "code-fast",
+        [
+            {
+                "role": "system",
+                "content": "You are an expert developer. Implement the task cleanly following the provided architecture plan.",
+            },
+            {
+                "role": "user",
+                "content": f"Task:\n{task}\n\nApproved architecture plan:\n{plan}\n\nWrite the complete, clean implementation.",
+            },
+        ],
+    )
+
