@@ -738,6 +738,23 @@ def _pick_first_available(candidates, available):
     return next(iter(available.keys()), None)
 
 
+def _default_opencode_permissions():
+    """Safe default OpenCode permissions for local LLM workflows."""
+    return {
+        "edit": "ask",
+        "bash": {
+            "*": "ask",
+            "git status*": "allow",
+            "git diff*": "allow",
+            "git log*": "allow",
+            "git show*": "allow",
+            "llm-stack status*": "allow",
+            "llm-stack review*": "allow",
+            "git push*": "deny",
+        },
+    }
+
+
 def _render_opencode_agents(primary_plan, primary_code):
     return {
         "llm-architect.md": (
@@ -747,19 +764,29 @@ def _render_opencode_agents(primary_plan, primary_code):
             f"model: llm-stack/{primary_plan}\n"
             "permission:\n"
             "  edit: deny\n"
+            "  bash: deny\n"
             "---\n"
             "You are a concise software architect running via llm-stack.\n"
             "Analyze the codebase, identify edge cases and risks, and produce clear, actionable implementation plans.\n"
-            "Do not edit files directly; return concrete file paths, line references, and step-by-step recommendations.\n"
+            "Do not edit files or run shell commands; return concrete file paths, line references, and step-by-step recommendations.\n"
         ),
         "llm-coder.md": (
             "---\n"
             "description: Parallel coding worker load-balanced across active llm-stack GPUs\n"
             "mode: subagent\n"
             f"model: llm-stack/{primary_code}\n"
+            "permission:\n"
+            "  edit: ask\n"
+            "  bash:\n"
+            '    "*": ask\n'
+            '    "git commit*": deny\n'
+            '    "git push*": deny\n'
+            '    "git reset*": deny\n'
+            '    "rm -rf*": deny\n'
             "---\n"
             "You are a focused implementation worker running on llm-stack's load-balanced coding pool.\n"
             "Implement scoped edits cleanly, verify syntax or tests when possible, and keep responses concise.\n"
+            "Never run git commit or git push.\n"
         ),
         "llm-reviewer.md": (
             "---\n"
@@ -768,10 +795,11 @@ def _render_opencode_agents(primary_plan, primary_code):
             f"model: llm-stack/{primary_plan}\n"
             "permission:\n"
             "  edit: deny\n"
+            "  bash: deny\n"
             "---\n"
             "You are a strict code reviewer running via llm-stack.\n"
             "Inspect changes for bugs, security issues, concurrency hazards, and missing edge cases.\n"
-            "Report findings ordered by severity with file paths and line numbers. Do not edit files.\n"
+            "Report findings ordered by severity with file paths and line numbers. Do not edit files or run shell commands.\n"
         ),
     }
 
@@ -894,8 +922,18 @@ def cmd_opencode_init(args):
         agents_cfg = dict(oc_cfg.get("agent", {})) if isinstance(oc_cfg.get("agent"), dict) else {}
         plan_cfg = dict(agents_cfg.get("plan", {})) if isinstance(agents_cfg.get("plan"), dict) else {}
         plan_cfg["model"] = f"llm-stack/{plan_model}"
+        if not getattr(args, "no_permissions", False):
+            plan_cfg.setdefault("permission", {"edit": "deny"})
         agents_cfg["plan"] = plan_cfg
         oc_cfg["agent"] = agents_cfg
+
+    permissions_updated = False
+    if not getattr(args, "no_permissions", False):
+        has_existing_perms = "permission" in oc_cfg or "permissions" in oc_cfg
+        if getattr(args, "reset_permissions", False) or not has_existing_perms:
+            oc_cfg.pop("permissions", None)
+            oc_cfg["permission"] = _default_opencode_permissions()
+            permissions_updated = True
 
     agent_files = _render_opencode_agents(plan_model, coder_model)
     skill_content = _render_opencode_skill(cfg)
@@ -927,8 +965,21 @@ def cmd_opencode_init(args):
         print(f"  Default model    : llm-stack/{primary_model}")
         print(f"  Small model      : llm-stack/{small_model}")
         print(f"  Plan agent model : llm-stack/{plan_model}")
+        primary_ctx = models[primary_model]["limit"]["context"]
+        if primary_ctx < 16384:
+            print(
+                f"  Warning          : '{primary_model}' context limit is {primary_ctx} (< 16384); "
+                "OpenCode agent loops may silently truncate context and hallucinate."
+            )
     else:
         print("  Default models   : preserved (--keep-default-model)")
+
+    if permissions_updated:
+        print("  Permissions      : safe defaults installed (edit=ask, bash=ask, git push=deny)")
+    elif getattr(args, "no_permissions", False):
+        print("  Permissions      : skipped (--no-permissions)")
+    else:
+        print("  Permissions      : preserved existing rules (use --reset-permissions to overwrite)")
 
     if not args.no_agents:
         os.makedirs(agents_dir, exist_ok=True)
@@ -973,6 +1024,12 @@ def cmd_opencode_status(args):
                 print(f"  small_model : {oc_cfg.get('small_model', '(unset)')}")
                 plan_m = ((oc_cfg.get("agent") or {}).get("plan") or {}).get("model", "(unset)")
                 print(f"  agent.plan  : {plan_m}")
+                perms = oc_cfg.get("permission") or oc_cfg.get("permissions")
+                print(
+                    "  permissions : CONFIGURED"
+                    if perms
+                    else "  permissions : UNCONFIGURED (run 'llm-stack opencode sync' to install safe defaults)"
+                )
             else:
                 print("opencode.json : PRESENT (provider 'llm-stack' not configured; run 'llm-stack opencode init')")
         except Exception as exc:
@@ -2352,6 +2409,16 @@ def build_parser():
         )
         p_oi.add_argument("--no-agents", action="store_true", help="Skip installing Markdown subagents")
         p_oi.add_argument("--no-skill", action="store_true", help="Skip installing the global llm-stack skill")
+        p_oi.add_argument(
+            "--no-permissions",
+            action="store_true",
+            help="Skip installing safe default permission rules in opencode.json",
+        )
+        p_oi.add_argument(
+            "--reset-permissions",
+            action="store_true",
+            help="Overwrite existing permission rules in opencode.json with safe defaults",
+        )
         p_oi.add_argument("--dry-run", action="store_true", help="Preview changes without writing files")
 
     p_os = osub.add_parser("status", help="Check OpenCode integration status")

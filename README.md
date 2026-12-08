@@ -8,7 +8,7 @@ Orchestrate multiple local and remote Ollama instances (via encrypted SSH tunnel
 
 - **Unified API endpoint** on `http://127.0.0.1:11400` with full streaming (SSE & NDJSON), compatible with OpenAI clients (Continue, Cline, Roo Code, Open WebUI, OpenAI SDK) and native Ollama clients.
 - **Role-based, pool-based & explicit routing**: call logical roles (`code-fast`, `chat-general`, `architect-14b`, …), load-balanced pools with automatic failover (`auto-agent`, `auto-code`, `auto-fast`, …), or target any backend directly with `<node>/<model>`.
-- **OpenCode integration** (`llm-stack opencode init`): automatically configures OpenCode with a unified `llm-stack` provider, load-balanced defaults (`model`, `small_model`, `agent.plan`), Markdown subagents (`@llm-architect`, `@llm-coder`, `@llm-reviewer`), and a global skill.
+- **OpenCode integration** (`llm-stack opencode init`): automatically configures OpenCode with a unified `llm-stack` provider, safe default permissions (`edit: ask`, `bash: ask`, `git push: deny`), load-balanced defaults (`model`, `small_model`, `agent.plan`), Markdown subagents (`@llm-architect`, `@llm-coder`, `@llm-reviewer`), and a global skill.
 - **Dynamic hot-plug node management**: add, disable, re-enable, or remove machines without restarting the router, with automatic local port allocation for SSH tunnels.
 - **Dynamic parallel multi-machine code review** (`llm-stack review`): automatically discovers all online machines, assigns complementary review lenses in parallel across available GPUs, and synthesizes a unified severity-ranked report using the fastest responsive node.
 - **Zero external dependencies**: requires only Python 3 standard library, `ssh`, and `ollama`.
