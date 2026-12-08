@@ -34,7 +34,8 @@ def build_parser():
     p_stats = sub.add_parser("stats", help="Show router runtime metrics, warm VRAM models, and recent routed requests")
     p_stats.add_argument("-n", "--limit", type=int, default=15, help="Max recent requests to display (default: 15)")
     p_stats.add_argument("--json", action="store_true", help="Output raw JSON from /stats")
-    sub.add_parser("doctor", help="Audit Ollama engine optimizations (Flash Attention, KV q8_0, num_ctx) and smart pools")
+    p_doc = sub.add_parser("doctor", help="Audit Ollama engine optimizations (Flash Attention, KV q8_0, num_ctx) and smart pools")
+    p_doc.add_argument("--fix", action="store_true", help="Interactively apply missing Ollama systemd drop-ins on remote SSH nodes")
     sub.add_parser("logs", help="Show recent log entries")
 
     p_auto = sub.add_parser("auto", help="Probe node hardware/models and recommend or apply Zero-Swap roles & smart pools")
@@ -269,7 +270,7 @@ def main():
     elif args.cmd == "stats":
         cmd_stats(args)
     elif args.cmd == "doctor":
-        cmd_doctor()
+        cmd_doctor(fix=getattr(args, "fix", False))
     elif args.cmd == "auto":
         cmd_auto(args)
     elif args.cmd == "sync":

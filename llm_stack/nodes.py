@@ -718,7 +718,7 @@ def _probe_ollama_env(binfo):
         return None
 
 
-def cmd_doctor():
+def cmd_doctor(fix=False):
     """Audit Ollama engine settings (Flash Attention, q8_0 KV cache, keep-alive), baked num_ctx, and router/OpenCode health."""
     cfg = load_config()
     rurl = router_url(cfg)
@@ -766,11 +766,10 @@ def cmd_doctor():
         if issues:
             print(f"         Missing optimizations: {', '.join(issues)}")
             if binfo.get("type") == "ssh":
-                needs_systemd_tip.append((bname, binfo.get("ssh_host", bname)))
+                needs_systemd_tip.append((bname, binfo))
 
     if needs_systemd_tip:
-        print("\n  Tip (copy-paste from this machine to configure remote Ollama systemd drop-ins):")
-        dropin = (
+        dropin_script = (
             "sudo mkdir -p /etc/systemd/system/ollama.service.d && "
             "printf '[Service]\\nEnvironment=OLLAMA_FLASH_ATTENTION=1\\n"
             "Environment=OLLAMA_KV_CACHE_TYPE=q8_0\\n"
@@ -779,8 +778,22 @@ def cmd_doctor():
             "| sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf >/dev/null && "
             "sudo systemctl daemon-reload && sudo systemctl restart ollama"
         )
-        for _, shost in needs_systemd_tip:
-            print(f'    ssh -t {shost} "{dropin}"')
+        if fix:
+            print("\n--- Applying Ollama systemd drop-ins via interactive SSH ---")
+            for bname, binfo in needs_systemd_tip:
+                shost = binfo.get("ssh_host", bname)
+                cmd = ["ssh", "-t"]
+                if binfo.get("ssh_port"):
+                    cmd += ["-p", str(binfo["ssh_port"])]
+                cmd += [shost, dropin_script]
+                print(f"\n[{bname}] Configuring {shost} (you may be prompted for sudo password)...")
+                proc = subprocess.run(cmd)
+                if proc.returncode == 0:
+                    print(f"[{bname}] OK — systemd drop-in applied and Ollama restarted.")
+                else:
+                    print(f"[{bname}] FAILED (exit {proc.returncode}).")
+        else:
+            print("\n  Tip: run 'llm-stack doctor --fix' to apply the systemd drop-in automatically over SSH.")
 
     # 3. Baked num_ctx check for /v1 safety
     print("\n--- Role Baked num_ctx Audit (/v1 OpenCode Safety) ---")
