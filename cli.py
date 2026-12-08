@@ -1766,8 +1766,95 @@ def _split_large_item(name, numbered_text, max_chars, overlap_lines=10):
     return slices
 
 
+def _run_static_analysis(items):
+    """Run lightweight local static checks (stdlib + optional ruff/bandit/shellcheck) on reviewed files."""
+    by_file = {}
+    py_paths = []
+    sh_paths = []
+
+    for name, numbered_text in items:
+        if name in ("git diff", "stdin") or name.startswith("git "):
+            continue
+        raw = _strip_line_numbers(numbered_text)
+        lower = name.lower()
+        first_line = raw.splitlines()[0] if raw.splitlines() else ""
+        full_path = os.path.abspath(name) if os.path.isfile(name) else None
+
+        if lower.endswith(".py"):
+            try:
+                ast.parse(raw, filename=name)
+            except SyntaxError as exc:
+                by_file.setdefault(name, []).append(
+                    f"- **{name}** (Line {exc.lineno or 1}): [CRITICAL] Python SyntaxError: {exc.msg}"
+                )
+            if full_path:
+                py_paths.append((name, full_path))
+        elif lower.endswith(".json"):
+            try:
+                json.loads(raw)
+            except json.JSONDecodeError as exc:
+                by_file.setdefault(name, []).append(
+                    f"- **{name}** (Line {exc.lineno}): [CRITICAL] Invalid JSON: {exc.msg}"
+                )
+        elif lower.endswith((".sh", ".bash")) or (
+            first_line.startswith("#!") and ("bash" in first_line or first_line.endswith("/sh"))
+        ):
+            if full_path:
+                sh_paths.append((name, full_path))
+                if shutil.which("bash"):
+                    proc = subprocess.run(["bash", "-n", full_path], capture_output=True, text=True, timeout=10)
+                    if proc.returncode != 0:
+                        msg = (proc.stderr or proc.stdout).strip().splitlines()[:3]
+                        for line in msg:
+                            by_file.setdefault(name, []).append(
+                                f"- **{name}** (Line 1): [CRITICAL] Shell syntax error: {line}"
+                            )
+
+    if py_paths and shutil.which("ruff"):
+        path_to_label = {fp: lbl for lbl, fp in py_paths}
+        try:
+            proc = subprocess.run(
+                ["ruff", "check", "--output-format=concise", "--no-fix"] + [fp for _, fp in py_paths],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            for line in proc.stdout.splitlines():
+                m = re.match(r"^(.+?):(\d+):\d+:\s*([A-Z]\d+)\s+(.+)$", line.strip())
+                if m:
+                    fp, ln, code, desc = m.groups()
+                    lbl = path_to_label.get(os.path.abspath(fp), fp)
+                    sev = "CRITICAL" if code.startswith(("E9", "F82", "F81")) else "IMPORTANT"
+                    by_file.setdefault(lbl, []).append(f"- **{lbl}** (Line {ln}): [{sev}] [ruff {code}] {desc}")
+        except Exception:
+            pass
+
+    if sh_paths and shutil.which("shellcheck"):
+        path_to_label = {fp: lbl for lbl, fp in sh_paths}
+        try:
+            proc = subprocess.run(
+                ["shellcheck", "-f", "gcc"] + [fp for _, fp in sh_paths],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            for line in proc.stdout.splitlines():
+                m = re.match(r"^(.+?):(\d+):\d+:\s*(error|warning|note):\s*(.+)$", line.strip())
+                if m:
+                    fp, ln, level, desc = m.groups()
+                    if level == "note":
+                        continue
+                    lbl = path_to_label.get(os.path.abspath(fp), fp)
+                    sev = "CRITICAL" if level == "error" else "IMPORTANT"
+                    by_file.setdefault(lbl, []).append(f"- **{lbl}** (Line {ln}): [{sev}] [shellcheck] {desc}")
+        except Exception:
+            pass
+
+    return by_file
+
+
 def _collect_review_items(args):
-    """Collect prioritized (label, numbered_text) items from --diff, stdin, files, and dirs."""
+    """Collect prioritized (label, numbered_text) items from --diff, --branch, --commit, stdin, files, and dirs."""
     items = []
     if args.diff:
         proc = subprocess.run(["git", "diff"], capture_output=True, text=True)
@@ -1781,6 +1868,30 @@ def _collect_review_items(args):
             print("Error: no changes found in git diff (working tree or staged).")
             sys.exit(1)
         items.append(("git diff", diff_txt))
+
+    if getattr(args, "branch", None):
+        ref = args.branch
+        proc = subprocess.run(["git", "diff", f"{ref}...HEAD"], capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"Error: git diff {ref}...HEAD failed: {proc.stderr.strip()}")
+            sys.exit(1)
+        diff_txt = proc.stdout.strip()
+        if not diff_txt:
+            print(f"Error: no diff found between '{ref}' and HEAD.")
+            sys.exit(1)
+        items.append((f"git diff {ref}...HEAD", diff_txt))
+
+    if getattr(args, "commit", None):
+        rev = args.commit
+        proc = subprocess.run(["git", "show", "--patch", "--format=", rev], capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"Error: git show {rev} failed: {proc.stderr.strip()}")
+            sys.exit(1)
+        diff_txt = proc.stdout.strip()
+        if not diff_txt:
+            print(f"Error: commit '{rev}' has an empty patch.")
+            sys.exit(1)
+        items.append((f"git commit {rev}", diff_txt))
 
     seen_paths = set()
     for target in args.files:
@@ -2072,6 +2183,27 @@ def cmd_review(args):
     mode_label = f"CHUNKED ({len(chunks)} chunks @ {chunk_chars} chars)" if chunked_mode else "SINGLE-CHUNK MULTI-LENS"
     print(f"=== DYNAMIC REVIEW ({n} active node{'s' if n > 1 else ''} | {mode_label}) ===")
     print(f"Target(s): {', '.join(labels)}")
+
+    static_by_file = {}
+    if not getattr(args, "no_static", False):
+        static_by_file = _run_static_analysis(items)
+        total_static = sum(len(v) for v in static_by_file.values())
+        if total_static:
+            print(f"\n=== STATIC PRE-CHECK ({total_static} finding(s)) ===")
+            for fname, flines in static_by_file.items():
+                for fl in flines[:10]:
+                    print(f"  {fl}")
+            for ch in chunks:
+                ch_static = []
+                for fname in ch["files"]:
+                    ch_static.extend(static_by_file.get(fname, [])[:10])
+                if ch_static:
+                    ch["text"] = (
+                        "=== STATIC ANALYSIS DIAGNOSTICS (VERIFIED) ===\n"
+                        + "\n".join(ch_static)
+                        + "\n\n"
+                        + ch["text"]
+                    )
     if omitted_chunks:
         print(
             f"[info] Chunk cap (--max-chunks {args.max_chunks}) reached: {omitted_chunks} chunk(s) omitted "
@@ -2320,6 +2452,7 @@ def cmd_review(args):
                 except Exception as exc:
                     requeued = False
                     stale = False
+                    retire_worker = False
                     with cond:
                         if job["idx"] in results_by_idx or stop_flag[0]:
                             stale = True
@@ -2333,13 +2466,20 @@ def cmd_review(args):
                                 job["attempts"] += 1
                                 pending.append(job)
                                 requeued = True
+                            # Retire a failing/timed-out worker if other healthy workers remain
+                            if active_threads[0] > 1:
+                                active_threads[0] -= 1
+                                retire_worker = True
                             cond.notify_all()
                     if not stale:
                         suffix = " -> re-queued to another node" if requeued else ""
+                        retire_tag = " [worker retired]" if retire_worker else ""
                         print(
-                            f"  [ERR] {my_node:10s} ({rev['target']}) | {ch['label']}: {exc}{suffix}",
+                            f"  [ERR] {my_node:10s} ({rev['target']}) | {ch['label']}: {exc}{suffix}{retire_tag}",
                             flush=True,
                         )
+                    if retire_worker:
+                        return
 
         threads = [
             threading.Thread(target=_worker, args=(rev,), daemon=True)
@@ -2371,24 +2511,37 @@ def cmd_review(args):
         final_report = "\n\n".join(parts)
 
     if len(results) >= 2 and not args.no_synth:
-        # Prefer a synthesizer with >=16k context among the fastest responsive nodes
-        best_by_target = {}
-        for r in results:
-            prev = best_by_target.get(r["target"])
-            if prev is None or r["tps"] > prev["tps"]:
-                best_by_target[r["target"]] = r
-        synth_rev = max(
-            best_by_target.values(),
-            key=lambda r: (r.get("ctx", 8192) >= 16384, r["tps"]),
-        )
-        findings_blocks = [
+        synth_override = getattr(args, "synth_role", None)
+        if synth_override:
+            s_node, s_model, s_ctx, s_en = _resolve_target_meta(cfg, synth_override)
+            if not s_en:
+                print(f"[warn] --synth-role '{synth_override}' is disabled; falling back to fastest reviewer.")
+                synth_override = None
+            else:
+                synth_rev = {"node": s_node, "target": synth_override, "model": s_model, "ctx": s_ctx}
+        if not synth_override:
+            # Prefer a synthesizer with >=16k context among the fastest responsive nodes
+            best_by_target = {}
+            for r in results:
+                prev = best_by_target.get(r["target"])
+                if prev is None or r["tps"] > prev["tps"]:
+                    best_by_target[r["target"]] = r
+            synth_rev = max(
+                best_by_target.values(),
+                key=lambda r: (r.get("ctx", 8192) >= 16384, r["tps"]),
+            )
+        findings_blocks = []
+        if static_by_file:
+            static_all = [fl for flines in static_by_file.values() for fl in flines[:10]]
+            findings_blocks.append("### Verified Static Analysis Pre-Check\n" + "\n".join(static_all))
+        findings_blocks.extend(
             (
                 f"### Chunk {r['chunk_idx'] + 1} ({r['chunk_label']}) — via {r['node']} ({r['model']})\n{r['content']}"
                 if chunked_mode
                 else f"### Review from {r['node']} ({r['model']}) — Focus: {r['lens']}\n{r['content']}"
             )
             for r in results
-        ]
+        )
         synth_title = "CHUNKED SYNTHESIS" if chunked_mode else "MULTI-NODE SYNTHESIS"
         gt_budget = max(2500, min(6000, int(max(2048, synth_rev.get("ctx", 8192) - 4000) * 1.2)))
         ground_truth = _build_ground_truth_context(items, findings_blocks, max_chars=gt_budget)
@@ -2983,6 +3136,119 @@ def cmd_fix(args):
         print(f"\n[patch] Saved unified diff to {args.patch} (apply with: git apply {args.patch})")
 
 
+def _parse_baked_num_ctx(show_resp):
+    """Extract baked num_ctx from Ollama /api/show response parameters, if any."""
+    params = (show_resp or {}).get("parameters") or ""
+    m = re.search(r"^\s*num_ctx\s+(\d+)\b", params, re.MULTILINE)
+    return int(m.group(1)) if m else None
+
+
+def _baked_ctx_model_name(base_model, ctx):
+    """Generate a clean Ollama model tag encoding the baked context length (e.g. qwen2.5-coder:14b-16k)."""
+    suffix = f"{ctx // 1024}k" if ctx % 1024 == 0 else str(ctx)
+    if ":" in base_model:
+        repo, tag = base_model.split(":", 1)
+        tag = re.sub(r"-\d+k$", "", tag)
+        if tag == "latest":
+            return f"{repo}:{suffix}"
+        return f"{repo}:{tag}-{suffix}"
+    return f"{base_model}:{suffix}"
+
+
+def cmd_model_list():
+    cfg = load_config()
+    backends = cfg.get("backends", {})
+    print("=== INSTALLED MODELS & BAKED CONTEXT ===")
+    for bname, binfo in backends.items():
+        if not is_enabled(binfo):
+            print(f"\n--- {bname} [DISABLED] ---")
+            continue
+        tags = http_get_json(f"{binfo['url']}/api/tags", timeout=3.0)
+        if not tags:
+            print(f"\n--- {bname} [OFFLINE] ({binfo['url']}) ---")
+            continue
+        print(f"\n--- {bname} [ONLINE] ({binfo['url']}) ---")
+        for m in tags.get("models", []):
+            mname = m.get("name", "?")
+            size_gb = (m.get("size", 0) or 0) / (1024 ** 3)
+            baked = None
+            try:
+                show, _, _ = http_post_json(f"{binfo['url']}/api/show", {"name": mname}, timeout=3.0)
+                baked = _parse_baked_num_ctx(show)
+            except Exception:
+                pass
+            ctx_lbl = f"baked num_ctx={baked}" if baked else "default num_ctx"
+            print(f"  - {mname:42s} ({size_gb:4.1f} GB | {ctx_lbl})")
+
+
+def cmd_model_sync_ctx(args):
+    """Create baked Ollama model variants with each role's configured num_ctx so /v1/chat/completions honors it."""
+    cfg = load_config()
+    backends = cfg.get("backends", {})
+    roles = cfg.get("roles", {})
+    target_roles = [args.role] if args.role else list(roles.keys())
+
+    created = 0
+    updated_cfg = False
+    for rname in target_roles:
+        if rname not in roles:
+            print(f"[skip] Unknown role '{rname}'")
+            continue
+        rinfo = roles[rname]
+        bname = rinfo["backend"]
+        binfo = backends.get(bname)
+        if not binfo or not is_enabled(binfo):
+            print(f"[skip] {rname}: backend '{bname}' disabled or missing")
+            continue
+        opts = dict(rinfo.get("options") or {})
+        ctx = opts.get("num_ctx")
+        if not ctx:
+            print(f"[skip] {rname}: no options.num_ctx configured")
+            continue
+        ctx = int(ctx)
+        base_model = rinfo["model"]
+        burl = binfo["url"].rstrip("/")
+
+        try:
+            show, _, _ = http_post_json(f"{burl}/api/show", {"name": base_model}, timeout=5.0)
+        except Exception as exc:
+            print(f"[skip] {rname} ({bname}:{base_model}): backend unreachable or model missing ({exc})")
+            continue
+
+        baked = _parse_baked_num_ctx(show)
+        if baked == ctx:
+            print(f"[ok]   {rname:16s} -> {bname}:{base_model} already bakes num_ctx={ctx}")
+            continue
+
+        new_name = _baked_ctx_model_name(base_model, ctx)
+        if args.dry_run:
+            print(f"[dry-run] Would create {bname}:{new_name} from {base_model} with parameters={opts}")
+            if args.update_config:
+                print(f"[dry-run] Would update role '{rname}'.model -> '{new_name}'")
+            continue
+
+        print(f"[create] {rname:16s}: creating {bname}:{new_name} from {base_model} (num_ctx={ctx})...", flush=True)
+        try:
+            http_post_json(
+                f"{burl}/api/create",
+                {"model": new_name, "from": base_model, "parameters": opts, "stream": False},
+                timeout=120.0,
+            )
+            created += 1
+            print(f"  [OK] Created {bname}:{new_name}")
+            if args.update_config:
+                rinfo["model"] = new_name
+                updated_cfg = True
+        except Exception as exc:
+            print(f"  [ERR] Failed to create {bname}:{new_name}: {exc}")
+
+    if updated_cfg:
+        save_config(cfg)
+        print(f"\n[saved] Updated {CONFIG_PATH} with baked num_ctx model names.")
+    elif created and not args.update_config:
+        print("\nTip: Re-run with --update-config to point roles in config.json to the baked variants.")
+
+
 def cmd_stats(args):
     cfg = load_config()
     rurl = router_url(cfg)
@@ -3084,7 +3350,14 @@ def build_parser():
     )
     p_rev.add_argument("files", nargs="*", help="File(s) or directory(ies) to review (or '-' for stdin)")
     p_rev.add_argument("--diff", action="store_true", help="Review current git diff")
+    p_rev.add_argument("--branch", help="Review git diff against a base branch/ref (git diff <ref>...HEAD)")
+    p_rev.add_argument("--commit", help="Review a specific git commit patch (git show <rev>)")
     p_rev.add_argument("--ext", nargs="+", help="Filter directory files by extension (e.g. --ext py sh)")
+    p_rev.add_argument(
+        "--synth-role",
+        help="Force a specific role or <node>/<model> for final ground-truth synthesis (e.g. nwi-glm, architect-14b)",
+    )
+    p_rev.add_argument("--no-static", action="store_true", help="Disable static analysis pre-pass (ast/ruff/shellcheck/json)")
     p_rev.add_argument(
         "--chunk-size",
         type=int,
@@ -3197,6 +3470,14 @@ def build_parser():
     p_prm = psub.add_parser("remove", help="Remove a pool")
     p_prm.add_argument("pool")
 
+    p_mod = sub.add_parser("model", help="Inspect installed models and bake num_ctx variants for /v1 clients")
+    msub = p_mod.add_subparsers(dest="model_cmd")
+    msub.add_parser("list", help="List installed models and baked num_ctx per online node")
+    p_msync = msub.add_parser("sync-ctx", help="Create baked Ollama model variants matching each role's options.num_ctx")
+    p_msync.add_argument("--role", help="Only sync a single role")
+    p_msync.add_argument("--update-config", action="store_true", help="Update config.json roles to point to baked variants")
+    p_msync.add_argument("--dry-run", action="store_true", help="Preview model creations without calling /api/create")
+
     p_oc = sub.add_parser("opencode", help="Configure OpenCode to use llm-stack (provider, subagents, global skill)")
     osub = p_oc.add_subparsers(dest="opencode_cmd")
 
@@ -3297,6 +3578,13 @@ def main():
             cmd_pool_remove(args)
         else:
             parser.parse_args(["pool", "--help"])
+    elif args.cmd == "model":
+        if args.model_cmd == "list":
+            cmd_model_list()
+        elif args.model_cmd == "sync-ctx":
+            cmd_model_sync_ctx(args)
+        else:
+            parser.parse_args(["model", "--help"])
     elif args.cmd == "opencode":
         if args.opencode_cmd in ("init", "sync"):
             cmd_opencode_init(args)
