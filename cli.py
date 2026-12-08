@@ -13,6 +13,7 @@ import time
 
 from llm_stack.core import *  # noqa: F401,F403
 from llm_stack.nodes import *  # noqa: F401,F403
+from llm_stack.autoconfig import *  # noqa: F401,F403
 from llm_stack.opencode import *  # noqa: F401,F403
 from llm_stack.chat import *  # noqa: F401,F403
 from llm_stack.review import *  # noqa: F401,F403
@@ -34,6 +35,20 @@ def build_parser():
     p_stats.add_argument("-n", "--limit", type=int, default=15, help="Max recent requests to display (default: 15)")
     p_stats.add_argument("--json", action="store_true", help="Output raw JSON from /stats")
     sub.add_parser("logs", help="Show recent log entries")
+
+    p_auto = sub.add_parser("auto", help="Probe node hardware/models and recommend or apply optimal roles & pools")
+    p_auto.add_argument("--apply", action="store_true", help="Write recommended roles and pools to config.json")
+    p_auto.add_argument("--replace", action="store_true", help="Replace existing roles/pools instead of merging")
+    p_auto.add_argument("--bench", action="store_true", help="Run a quick 12-token speed probe per node to rank pools")
+
+    p_sync = sub.add_parser("sync", help="One-command sync: optional --auto -> bake num_ctx -> sync & reload OpenCode")
+    p_sync.add_argument("--auto", action="store_true", help="Also run hardware/model auto-configuration before syncing")
+    p_sync.add_argument("--replace", action="store_true", help="With --auto, replace existing roles/pools instead of merging")
+    p_sync.add_argument("--bench", action="store_true", help="With --auto, run a quick speed probe per node")
+    p_sync.add_argument("--no-ctx", action="store_true", help="Skip baking num_ctx Ollama model variants")
+    p_sync.add_argument("--no-opencode", action="store_true", help="Skip syncing OpenCode configuration")
+    p_sync.add_argument("--config-dir", help="Custom OpenCode config directory")
+    p_sync.add_argument("--dry-run", action="store_true", help="Preview changes without modifying models or configs")
 
     p_warm = sub.add_parser("warmup", help="Preload roles into memory")
     p_warm.add_argument("roles", nargs="*")
@@ -128,6 +143,7 @@ def build_parser():
     p_nadd.add_argument("--desc", default="", help="Human-readable machine description")
     p_nadd.add_argument("--replace", action="store_true", help="Overwrite if the node already exists")
     p_nadd.add_argument("--connect", action="store_true", help="Open tunnel even if router is stopped")
+    p_nadd.add_argument("--auto", action="store_true", help="Automatically probe, configure roles/pools, bake num_ctx, and sync OpenCode")
 
     p_nrm = nsub.add_parser("remove", help="Remove a machine and close its tunnel")
     p_nrm.add_argument("name", help="Name of the machine to remove")
@@ -237,6 +253,10 @@ def main():
         cmd_status()
     elif args.cmd == "stats":
         cmd_stats(args)
+    elif args.cmd == "auto":
+        cmd_auto(args)
+    elif args.cmd == "sync":
+        cmd_sync(args)
     elif args.cmd == "logs":
         cmd_logs()
     elif args.cmd == "warmup":

@@ -335,7 +335,13 @@ def cmd_node_add(args):
             if models:
                 print(f"  Detected models on '{name}' : {', '.join(models)}")
                 print(f"  Available immediately via '{name}/{models[0]}'")
-                print(f"  Create a dedicated role: llm-stack role add my-role {name} {models[0]}")
+                if getattr(args, "auto", False):
+                    import types
+                    from .autoconfig import cmd_sync
+                    print()
+                    cmd_sync(types.SimpleNamespace(auto=True, dry_run=False, bench=False, replace=False))
+                else:
+                    print(f"  Tip: run 'llm-stack sync --auto' to auto-configure roles, pools, num_ctx, and OpenCode.")
 
 
 def cmd_node_remove(args):
