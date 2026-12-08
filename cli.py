@@ -2060,16 +2060,17 @@ def cmd_review(args):
 
     def _make_sys_prompt(lens_title, lens_desc):
         return (
-            "You are a disciplined senior code reviewer. "
+            "You are a thorough senior code reviewer. "
             f"Primary focus: {lens_title} ({lens_desc}).{extra}\n"
             "Rules:\n"
             f"{omitted_rule}"
-            "- Report ONLY high-confidence, verifiable bugs, crashes, race conditions, resource leaks, or security flaws actually present in the shown lines.\n"
-            "- If no concrete bugs exist in this slice, reply ONLY with: `No concrete bugs found.` (do NOT pad with weak findings).\n"
-            "- NEVER report: (a) missing HTTP methods/endpoints/functions listed in the file outline or unrequested by the code, "
-            "(b) using print/sys.stderr instead of the logging module, (c) broad exception handling unless it causes a specific bug, "
-            "(d) style, comment, docstring, or type-hint nitpicks, or invalid syntax suggestions (such as comments in .json files).\n"
-            "- Every finding MUST accurately match the exact code at the cited line number.\n"
+            "- Carefully inspect the shown code for real bugs, crashes, unhandled edge cases, logic errors, "
+            "race conditions, resource/socket leaks, silent failures, or security vulnerabilities.\n"
+            "- Report up to 5 concrete, verifiable findings grounded in the exact code at the cited line number.\n"
+            "- Only reply `No concrete bugs found.` after verifying there are genuinely no bugs, edge cases, or error-handling flaws in this slice.\n"
+            "- Do NOT report: (a) functions/methods that already appear in the `[File outline]` header or unrequested HTTP methods (e.g. HEAD/PUT/DELETE), "
+            "(b) using print/sys.stderr instead of the logging module, (c) pure comment, docstring, or type-hint requests, "
+            "or (d) invalid syntax suggestions (such as comments in .json files).\n"
             "- Format every finding strictly as: `- **<exact_filename>** (Line N): [CRITICAL|IMPORTANT|SUGGESTION] <issue> — <fix>`."
         )
 
@@ -2166,70 +2167,151 @@ def cmd_review(args):
         full_lens_desc = "critical bugs, security, edge cases, architecture, and maintainability"
         sys_prompt = _make_sys_prompt(full_lens_title, full_lens_desc)
 
-        # Shared work queue with per-node dynamic stealing and single-retry failover
+        # Shared work queue with dynamic work-stealing, failover, and speculative straggler rescue
         pending = [
-            {"idx": idx, "chunk": ch, "attempts": 0, "avoid_node": None}
+            {"idx": idx, "chunk": ch, "attempts": 0, "avoid_nodes": set()}
             for idx, ch in enumerate(chunks)
         ]
+        in_flight = {}
+        results_by_idx = {}
+        completed_walls = []
+        completed_by_node = {}
         cond = threading.Condition()
-        live_workers = [n]
-        completed_count = [0]
+        active_threads = [n]
+        stop_flag = [False]
         total_chunks = len(chunks)
+        hedge_min = 30.0 if args.deep else 12.0
+        hedge_max = 90.0 if args.deep else 45.0
 
         def _worker(rev):
             my_node = rev["node"]
             while True:
                 job = None
+                rescued_from = None
                 with cond:
                     while True:
+                        if stop_flag[0] or len(results_by_idx) >= total_chunks:
+                            stop_flag[0] = True
+                            active_threads[0] -= 1
+                            cond.notify_all()
+                            return
+
+                        # 1. Pick next pending chunk not avoiding this node
                         pick_pos = None
                         for pos, cand in enumerate(pending):
-                            if cand["avoid_node"] != my_node:
+                            if my_node not in cand["avoid_nodes"]:
                                 pick_pos = pos
                                 break
                         if pick_pos is not None:
                             job = pending.pop(pick_pos)
+                            in_flight[job["idx"]] = {
+                                "job": job,
+                                "node": my_node,
+                                "started": time.monotonic(),
+                                "hedged": False,
+                            }
                             break
-                        if not pending or live_workers[0] <= 1:
-                            live_workers[0] -= 1
+
+                        # 2. Exit cleanly if no work remains (or only unassignable jobs and no other workers)
+                        if not pending and not in_flight:
+                            active_threads[0] -= 1
                             cond.notify_all()
                             return
-                        # Only chunks avoiding this node remain; let another healthy worker grab them
-                        cond.wait(timeout=0.5)
+                        if pending and not in_flight and active_threads[0] <= 1:
+                            active_threads[0] -= 1
+                            cond.notify_all()
+                            return
+
+                        # 3. Speculative straggler rescue (hedging) by proven fast workers
+                        if not pending and completed_by_node.get(my_node, 0) > 0 and in_flight:
+                            now = time.monotonic()
+                            sorted_walls = sorted(completed_walls)
+                            median_wall = sorted_walls[len(sorted_walls) // 2] if sorted_walls else 5.0
+                            hedge_after = max(hedge_min, min(hedge_max, median_wall * 4.0))
+                            oldest_idx = None
+                            oldest_elapsed = 0.0
+                            for c_idx, info in in_flight.items():
+                                if (
+                                    not info["hedged"]
+                                    and info["node"] != my_node
+                                    and c_idx not in results_by_idx
+                                    and my_node not in info["job"]["avoid_nodes"]
+                                ):
+                                    elapsed = now - info["started"]
+                                    if elapsed >= hedge_after and elapsed > oldest_elapsed:
+                                        oldest_elapsed = elapsed
+                                        oldest_idx = c_idx
+                            if oldest_idx is not None:
+                                info = in_flight[oldest_idx]
+                                info["hedged"] = True
+                                job = info["job"]
+                                rescued_from = info["node"]
+                                break
+
+                        # 4. Stay alive while other workers have in-flight chunks (for failover/hedging)
+                        cond.wait(timeout=1.0)
 
                 ch = job["chunk"]
                 try:
                     res = _run_one(rev, ch["label"], sys_prompt, ch["text"], ch["label"], job["idx"])
+                    first_to_finish = False
+                    done_n = 0
                     with cond:
-                        results.append(res)
-                        completed_count[0] += 1
-                        done_n = completed_count[0]
-                    print(
-                        f"  [{done_n}/{total_chunks}] [OK] {res['node']:10s} ({res['target']}) | {ch['label']} | "
-                        f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
-                        flush=True,
-                    )
+                        if job["idx"] not in results_by_idx:
+                            first_to_finish = True
+                            results_by_idx[job["idx"]] = res
+                            in_flight.pop(job["idx"], None)
+                            completed_walls.append(res["wall"])
+                            completed_by_node[my_node] = completed_by_node.get(my_node, 0) + 1
+                            done_n = len(results_by_idx)
+                            if done_n >= total_chunks:
+                                stop_flag[0] = True
+                            cond.notify_all()
+                    if first_to_finish:
+                        tag = f" [rescued from {rescued_from}]" if rescued_from else ""
+                        print(
+                            f"  [{done_n}/{total_chunks}] [OK] {res['node']:10s} ({res['target']}) | {ch['label']}{tag} | "
+                            f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
+                            flush=True,
+                        )
                 except Exception as exc:
                     requeued = False
+                    stale = False
                     with cond:
-                        if job["attempts"] == 0 and live_workers[0] > 1:
-                            job["attempts"] = 1
-                            job["avoid_node"] = my_node
-                            pending.append(job)
+                        if job["idx"] in results_by_idx or stop_flag[0]:
+                            stale = True
+                        else:
+                            if not rescued_from:
+                                in_flight.pop(job["idx"], None)
+                            elif job["idx"] in in_flight:
+                                in_flight[job["idx"]]["hedged"] = False
+                            job["avoid_nodes"].add(my_node)
+                            if not rescued_from and len(job["avoid_nodes"]) < len(reviewers) and active_threads[0] > 1:
+                                job["attempts"] += 1
+                                pending.append(job)
+                                requeued = True
                             cond.notify_all()
-                            requeued = True
-                    suffix = " -> re-queued to another node" if requeued else ""
-                    print(
-                        f"  [ERR] {my_node:10s} ({rev['target']}) | {ch['label']}: {exc}{suffix}",
-                        flush=True,
-                    )
+                    if not stale:
+                        suffix = " -> re-queued to another node" if requeued else ""
+                        print(
+                            f"  [ERR] {my_node:10s} ({rev['target']}) | {ch['label']}: {exc}{suffix}",
+                            flush=True,
+                        )
 
-        with ThreadPoolExecutor(max_workers=n) as pool:
-            futs = [pool.submit(_worker, rev) for rev in reviewers]
-            for fut in futs:
-                fut.result()
+        threads = [
+            threading.Thread(target=_worker, args=(rev,), daemon=True)
+            for rev in reviewers
+        ]
+        for t in threads:
+            t.start()
 
-        results.sort(key=lambda r: r["chunk_idx"])
+        with cond:
+            while len(results_by_idx) < total_chunks and active_threads[0] > 0:
+                cond.wait(timeout=0.5)
+            stop_flag[0] = True
+            cond.notify_all()
+
+        results = [results_by_idx[i] for i in sorted(results_by_idx)]
 
     if not results:
         print("No review completed successfully.")
