@@ -106,7 +106,8 @@ Ollama ignores `options.num_ctx` on its OpenAI `/v1/chat/completions` endpoint. 
 
 ```bash
 llm-stack sync --auto
-llm-stack doctor    # audit Flash Attention, q8_0 KV cache, baked num_ctx & smart pools
+llm-stack doctor        # audit Flash Attention, q8_0 KV cache, baked num_ctx & smart pools
+llm-stack doctor --fix  # apply the Ollama systemd drop-in over SSH automatically
 ```
 
 What gets configured in `~/.config/opencode/`:
@@ -146,12 +147,12 @@ llm-stack test      # Run tok/s benchmarks through the router
 Example `llm-stack stats` output:
 
 ```text
-=== LLM STACK ROUTER STATS (uptime 01:12:04) ===
+=== LLM STACK ROUTER STATS (uptime 01:12:04 | KV sessions: 3) ===
 --- Backends ---
-  NODE           STATE    INFL   REQS  ERRS  EMA_TTFT   EMA_LAT  LAST MODEL
-  local          ON          0     42     0     0.18s     1.92s  qwen2.5-coder:7b-16k
-  lou            ON          0      7     0     1.40s     9.85s  qwen2.5-coder:14b-8k
-  nwi-laptop     ON          0      3     1     2.10s    18.40s  glm-4.7-flash:16k
+  NODE         STATE     SLOT  REQS ERRS    TTFT     LAT  WARM VRAM
+  local        ON         0/1    42    0   0.36s   1.92s  qwen3:8b-16k
+  lou          ON         0/1     7    0   1.40s   9.85s  qwen2.5-coder:7b-8k
+  nwi-laptop   ON         0/1     3    0   2.10s  18.40s  glm-4.7-flash:16k
 ```
 
 The router also runs a background SSH watchdog (configurable via `LLM_STACK_WATCHDOG_INTERVAL`, default `30s`) that automatically reopens dropped SSH tunnels after sleep or network blips (using `autossh` if installed).
@@ -162,7 +163,7 @@ The router also runs a background SSH watchdog (configurable via `LLM_STACK_WATC
 
 | Group | Commands |
 | --- | --- |
-| **Lifecycle** | `start`, `stop`, `restart`, `status`, `stats [-n N] [--json]`, `doctor`, `logs`, `warmup`, `test` |
+| **Lifecycle** | `start`, `stop`, `restart`, `status`, `stats [-n N] [--json]`, `doctor [--fix]`, `logs`, `warmup`, `test` |
 | **Auto & Sync** | `auto [--apply] [--replace] [--multi-model] [--bench]`, `sync [--auto] [--dry-run]` |
 | **Nodes** | `node list`, `node add <name> (--ssh <host> \| --url <http>) [--auto]`, `node enable\|disable\|remove <name>` |
 | **Roles** | `role list`, `role add <role> <node> <model> [--ctx N]`, `role remove <role>` |
