@@ -102,11 +102,14 @@ llm-stack opencode wrapper
 llm-stack ask code-fast "Write a bash incremental backup script"
 
 # Dynamic parallel review across all currently online machines + merged synthesis
-# (auto-saves the latest report to run/last-review.md; use --save to also export it)
+# Large files/directories are automatically split into overlapping line-aligned chunks
+# and distributed dynamically across all active GPUs (auto-saved to run/last-review.md)
 llm-stack review router.py
 llm-stack review router.py --save review.md
 llm-stack review . --ext py                      # review a whole folder (respects .gitignore)
-llm-stack review ~/git/llm-stack --list-files    # preview files matched in a folder
+llm-stack review ~/git/llm-stack --list-files    # preview matched files and chunk plan
+llm-stack review cli.py --chunk-size 16000       # tune per-chunk budget (default: auto from num_ctx)
+llm-stack review . --max-chunks 0                # lift the default 24-chunk safety cap
 llm-stack review router.py --deep                # prefer larger models (14B+)
 llm-stack review --diff --focus "concurrency and error handling"
 llm-stack review router.py --raw                 # also print each machine's raw review

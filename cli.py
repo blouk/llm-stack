@@ -21,6 +21,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1235,7 +1236,12 @@ REVIEW_LENSES = [
 def _model_review_score(model_name, role_name="", deep=False):
     text = f"{role_name} {model_name}".lower()
     m = re.search(r"(\d+(?:\.\d+)?)b\b", text)
-    size = float(m.group(1)) if m else 7.0
+    if m:
+        size = float(m.group(1))
+    elif "glm-4" in text or "glm4" in text:
+        size = 30.0
+    else:
+        size = 7.0
     if not deep:
         # Favor models that stay fast in VRAM (7B-9B sweet spot); penalize slow CPU-offload 14B+ unless --deep
         if size > 10.0:
@@ -1289,16 +1295,18 @@ def _discover_reviewers(cfg, explicit_roles=None, deep=False):
     if explicit_roles:
         for req in explicit_roles:
             if req in roles:
-                bname = roles[req]["backend"]
-                model = roles[req]["model"]
+                rinfo = roles[req]
+                bname = rinfo["backend"]
+                model = rinfo["model"]
+                ctx = int(rinfo.get("options", {}).get("num_ctx", 8192))
                 if bname in online:
-                    reviewers.append({"node": bname, "target": req, "model": model})
+                    reviewers.append({"node": bname, "target": req, "model": model, "ctx": ctx})
                 else:
                     print(f"[skip] Role '{req}' skipped (node '{bname}' offline or disabled)")
             elif "/" in req:
                 bname, model = req.split("/", 1)
                 if bname in online:
-                    reviewers.append({"node": bname, "target": req, "model": model})
+                    reviewers.append({"node": bname, "target": req, "model": model, "ctx": 8192})
                 else:
                     print(f"[skip] Target '{req}' skipped (node '{bname}' offline or disabled)")
             else:
@@ -1317,8 +1325,10 @@ def _discover_reviewers(cfg, explicit_roles=None, deep=False):
         # 1. Explicit per-node review_role override if configured
         pref_role = binfo.get("review_role")
         if pref_role and pref_role in roles and roles[pref_role]["backend"] == bname:
+            rinfo = roles[pref_role]
+            ctx = int(rinfo.get("options", {}).get("num_ctx", 8192))
             reviewers.append(
-                {"node": bname, "target": pref_role, "model": roles[pref_role]["model"]}
+                {"node": bname, "target": pref_role, "model": rinfo["model"], "ctx": ctx}
             )
             continue
 
@@ -1333,15 +1343,16 @@ def _discover_reviewers(cfg, explicit_roles=None, deep=False):
                 node_roles,
                 key=lambda item: _model_review_score(item[1]["model"], item[0], deep=deep),
             )
+            ctx = int(best_rinfo.get("options", {}).get("num_ctx", 8192))
             reviewers.append(
-                {"node": bname, "target": best_rname, "model": best_rinfo["model"]}
+                {"node": bname, "target": best_rname, "model": best_rinfo["model"], "ctx": ctx}
             )
             continue
 
         # 3. Fallback: best installed model directly via <node>/<model>
         best_model = max(installed, key=lambda m: _model_review_score(m, deep=deep))
         reviewers.append(
-            {"node": bname, "target": f"{bname}/{best_model}", "model": best_model}
+            {"node": bname, "target": f"{bname}/{best_model}", "model": best_model, "ctx": 8192}
         )
 
     return reviewers
@@ -1375,6 +1386,30 @@ REVIEW_BINARY_EXTS = {
     ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".wav", ".avi",
     ".sqlite", ".db", ".gguf", ".safetensors", ".pt", ".pth",
 }
+
+REVIEW_CODE_EXTS = {
+    ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+    ".go", ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+    ".java", ".kt", ".kts", ".cs", ".rb", ".php", ".swift", ".scala",
+    ".lua", ".sql", ".sh", ".bash", ".zsh", ".fish", ".ps1",
+    ".html", ".css", ".scss", ".sass", ".less", ".vue", ".svelte",
+}
+
+REVIEW_DOC_EXTS = {
+    ".md", ".markdown", ".rst", ".txt", ".adoc", ".org",
+}
+
+
+def _review_file_priority(rel, full):
+    """Order directory files so source code is prioritized before config and docs."""
+    base = os.path.basename(rel)
+    base_lower = base.lower()
+    _, ext = os.path.splitext(base_lower)
+    if base.startswith(".") or ext in REVIEW_DOC_EXTS or base_lower.startswith("license"):
+        return 2
+    if ext in REVIEW_CODE_EXTS or (not ext and os.access(full, os.X_OK)):
+        return 0
+    return 1
 
 
 def _is_binary_file(path):
@@ -1434,11 +1469,263 @@ def _iter_directory_files(dirpath, exts=None):
         if _is_binary_file(full):
             continue
         results.append((rel, full))
+    results.sort(key=lambda item: (_review_file_priority(item[0], item[1]), item[0]))
     return results
 
 
-def _collect_review_input(args):
-    chunks = []
+REVIEW_BOUNDARY_RE = re.compile(
+    r"^(?:\s*\d+\s*\|\s*)?"
+    r"(?:def |async def |class |function |export |func |fn |struct |impl |interface |type |public |private |protected |## |diff --git )"
+)
+LINE_NUM_PREFIX_RE = re.compile(r"^\s*(\d+)\s*\|\s?")
+FINDING_LINE_RE = re.compile(
+    r"(?:\*\*([^*]+?)\*\*|([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+))\s*\(\s*Lines?\s*(\d+)(?:\s*[-–]\s*(\d+))?\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _strip_line_numbers(numbered_text):
+    """Strip '  12 | ' prefixes added for review prompts back to raw source."""
+    return "\n".join(LINE_NUM_PREFIX_RE.sub("", line, count=1) for line in numbered_text.splitlines())
+
+
+def _extract_file_outline(name, numbered_text, max_chars=900):
+    """Build a compact symbol/line outline (AST for Python, regex fallback otherwise)."""
+    if not numbered_text or name in ("git diff", "stdin"):
+        return ""
+
+    entries = []
+    if name.lower().endswith((".py", ".pyi")):
+        raw = _strip_line_numbers(numbered_text)
+        try:
+            tree = ast.parse(raw)
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                    end_ln = getattr(node, "end_lineno", node.lineno)
+                    entries.append(f"{prefix} {node.name} (L{node.lineno}-{end_ln})")
+                elif isinstance(node, ast.ClassDef):
+                    end_ln = getattr(node, "end_lineno", node.lineno)
+                    methods = [
+                        f"{m.name}(L{m.lineno})"
+                        for m in node.body
+                        if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    ]
+                    if methods:
+                        m_str = ", ".join(methods[:12])
+                        if len(methods) > 12:
+                            m_str += f", +{len(methods) - 12} more"
+                        entries.append(f"class {node.name} (L{node.lineno}-{end_ln}): {m_str}")
+                    else:
+                        entries.append(f"class {node.name} (L{node.lineno}-{end_ln})")
+        except SyntaxError:
+            entries = []
+
+    if not entries:
+        for idx, line in enumerate(numbered_text.splitlines(), 1):
+            if REVIEW_BOUNDARY_RE.match(line):
+                m = LINE_NUM_PREFIX_RE.match(line)
+                ln = int(m.group(1)) if m else idx
+                clean = LINE_NUM_PREFIX_RE.sub("", line, count=1).strip()
+                if len(clean) > 72:
+                    clean = clean[:69] + "..."
+                entries.append(f"L{ln}: {clean}")
+
+    if not entries:
+        return ""
+
+    out = []
+    used = 0
+    for idx, entry in enumerate(entries):
+        if used + len(entry) + 2 > max_chars:
+            rem = len(entries) - idx
+            if rem > 0:
+                out.append(f"... (+{rem} more)")
+            break
+        out.append(entry)
+        used += len(entry) + 2
+    return "; ".join(out)
+
+
+def _build_ground_truth_context(items, findings_blocks, max_chars=4500):
+    """Build file outlines + exact verbatim excerpts around cited line numbers for synthesis verification."""
+    by_name = {}
+    by_base = {}
+    base_counts = {}
+    for name, numbered_text in items:
+        lines = numbered_text.splitlines()
+        by_name[name] = (numbered_text, lines)
+        base = os.path.basename(name)
+        base_counts[base] = base_counts.get(base, 0) + 1
+        by_base[base] = name
+
+    def _resolve_name(raw_name):
+        cand = raw_name.strip().strip("`")
+        if cand in by_name:
+            return cand
+        norm = cand.lstrip("./")
+        if norm in by_name:
+            return norm
+        base = os.path.basename(cand)
+        if base_counts.get(base) == 1 and base in by_base:
+            return by_base[base]
+        return None
+
+    sections = []
+    used = 0
+
+    # 1. Compact file outlines for all reviewed files
+    outline_lines = []
+    for name, (numbered_text, lines) in by_name.items():
+        outline = _extract_file_outline(name, numbered_text, max_chars=700)
+        if outline:
+            outline_lines.append(f"- {name} ({len(lines)} lines): {outline}")
+        else:
+            outline_lines.append(f"- {name} ({len(lines)} lines)")
+    if outline_lines:
+        outline_blk = "=== FILE OUTLINES ===\n" + "\n".join(outline_lines)
+        sections.append(outline_blk)
+        used += len(outline_blk) + 2
+
+    # 2. Extract cited (file, line) ranges from raw findings
+    cited_windows = {}
+    invalid_notes = []
+    seen_invalid = set()
+    all_raw = "\n".join(findings_blocks)
+    for m in FINDING_LINE_RE.finditer(all_raw):
+        fname_raw = m.group(1) or m.group(2) or ""
+        resolved = _resolve_name(fname_raw)
+        if not resolved:
+            continue
+        start_ln = int(m.group(3))
+        end_ln = int(m.group(4)) if m.group(4) else start_ln
+        total_lines = len(by_name[resolved][1])
+        if start_ln < 1 or start_ln > total_lines:
+            key = (resolved, start_ln)
+            if key not in seen_invalid:
+                seen_invalid.add(key)
+                invalid_notes.append(
+                    f"- INVALID LINE CITATION: {resolved} has only {total_lines} lines (line {start_ln} does not exist)."
+                )
+            continue
+        win_start = max(1, start_ln - 3)
+        win_end = min(total_lines, max(start_ln, end_ln) + 3)
+        cited_windows.setdefault(resolved, []).append((win_start, win_end))
+
+    if invalid_notes:
+        inv_blk = "=== INVALID CITATIONS ===\n" + "\n".join(invalid_notes[:12])
+        sections.append(inv_blk)
+        used += len(inv_blk) + 2
+
+    # 3. Merge overlapping line windows per file and include verbatim ground-truth code
+    for fname, windows in cited_windows.items():
+        windows.sort()
+        merged_wins = []
+        for ws, we in windows:
+            if merged_wins and ws <= merged_wins[-1][1] + 2:
+                merged_wins[-1] = (merged_wins[-1][0], max(merged_wins[-1][1], we))
+            else:
+                merged_wins.append((ws, we))
+
+        _, file_lines = by_name[fname]
+        for ws, we in merged_wins:
+            excerpt = "\n".join(file_lines[ws - 1 : we])
+            blk = f"=== VERBATIM EXCERPT: {fname} (lines {ws}-{we}) ===\n{excerpt}"
+            if used + len(blk) + 2 > max_chars:
+                break
+            sections.append(blk)
+            used += len(blk) + 2
+
+    return "\n\n".join(sections)
+
+
+def _compute_chunk_budget(reviewers, explicit_chunk_size=None, explicit_max_chars=None, no_chunk=False):
+    """Compute a safe per-chunk character budget based on active reviewers' num_ctx."""
+    if explicit_chunk_size is not None:
+        return max(2000, explicit_chunk_size)
+    if explicit_max_chars is not None:
+        return max(2000, explicit_max_chars)
+    if no_chunk:
+        return 28000
+    min_ctx = min((r.get("ctx", 8192) for r in reviewers), default=8192)
+    usable_tokens = max(2048, min_ctx - 2500)
+    # ~3.0 chars/token for line-numbered code; cap at 24k chars to keep local 7B-14B models sharp
+    return max(8000, min(24000, int(usable_tokens * 3.0)))
+
+
+def _split_large_item(name, numbered_text, max_chars, overlap_lines=10):
+    """Split an oversized numbered file/diff into overlapping line-aligned chunks with a symbol outline."""
+    lines = numbered_text.splitlines()
+    total_lines = len(lines)
+    if total_lines == 0:
+        return [{
+            "label": name,
+            "files": [name],
+            "text": f"=== FILE: {name} ===\n",
+            "partial_file": False,
+        }]
+
+    outline = _extract_file_outline(name, numbered_text, max_chars=min(900, max(250, max_chars // 12)))
+    outline_prefix = f"[File outline — all symbols in {name}: {outline}]\n" if outline else ""
+
+    header_reserve = (
+        len(f"=== FILE: {name} (lines {total_lines}-{total_lines} of {total_lines}) ===\n")
+        + len(outline_prefix)
+        + 16
+    )
+    body_budget = max(1000, max_chars - header_reserve)
+
+    slices = []
+    start = 0
+    while start < total_lines:
+        used = 0
+        end = start
+        while end < total_lines:
+            line_len = len(lines[end]) + 1
+            if end > start and used + line_len > body_budget:
+                break
+            used += line_len
+            end += 1
+
+        # Prefer cutting right before a top-level function/class/diff boundary in the last 30%
+        if end < total_lines:
+            min_cut = start + max(1, int((end - start) * 0.7))
+            for cand in range(end - 1, min_cut - 1, -1):
+                if REVIEW_BOUNDARY_RE.match(lines[cand]):
+                    end = cand
+                    break
+
+        slice_lines = list(lines[start:end])
+        if len(slice_lines) == 1 and len(slice_lines[0]) > body_budget:
+            slice_lines[0] = slice_lines[0][:body_budget] + " ... [LINE TRUNCATED]"
+
+        m_start = LINE_NUM_PREFIX_RE.match(slice_lines[0])
+        m_end = LINE_NUM_PREFIX_RE.match(slice_lines[-1])
+        start_no = int(m_start.group(1)) if m_start else (start + 1)
+        end_no = int(m_end.group(1)) if m_end else end
+
+        body = "\n".join(slice_lines)
+        slices.append({
+            "label": f"{name} (lines {start_no}-{end_no})",
+            "files": [name],
+            "text": (
+                f"=== FILE: {name} (lines {start_no}-{end_no} of {total_lines}) ===\n"
+                f"{outline_prefix}{body}"
+            ),
+            "partial_file": True,
+        })
+
+        if end >= total_lines:
+            break
+        next_start = end - overlap_lines
+        start = next_start if next_start > start else end
+
+    return slices
+
+
+def _collect_review_items(args):
+    """Collect prioritized (label, numbered_text) items from --diff, stdin, files, and dirs."""
+    items = []
     if args.diff:
         proc = subprocess.run(["git", "diff"], capture_output=True, text=True)
         diff_txt = proc.stdout.strip()
@@ -1450,12 +1737,12 @@ def _collect_review_input(args):
         if not diff_txt:
             print("Error: no changes found in git diff (working tree or staged).")
             sys.exit(1)
-        chunks.append(("git diff", diff_txt))
+        items.append(("git diff", diff_txt))
 
     seen_paths = set()
     for target in args.files:
         if target == "-":
-            chunks.append(("stdin", sys.stdin.read()))
+            items.append(("stdin", sys.stdin.read()))
         elif os.path.isdir(target):
             dir_files = _iter_directory_files(target, exts=args.ext)
             if not dir_files:
@@ -1471,7 +1758,7 @@ def _collect_review_input(args):
                     f"{idx:4d} | {line}" for idx, line in enumerate(content.splitlines(), 1)
                 )
                 label = rel if target in (".", "./") else os.path.join(target.rstrip("/"), rel)
-                chunks.append((label, numbered))
+                items.append((label, numbered))
         elif os.path.isfile(target):
             full = os.path.abspath(target)
             if full in seen_paths:
@@ -1482,59 +1769,240 @@ def _collect_review_input(args):
             numbered = "\n".join(
                 f"{idx:4d} | {line}" for idx, line in enumerate(content.splitlines(), 1)
             )
-            chunks.append((target, numbered))
+            items.append((target, numbered))
         else:
             print(f"Error: path not found '{target}'.")
             sys.exit(1)
 
-    if not chunks:
+    if not items:
         print("Usage: llm-stack review <file_or_dir...> | --diff | -")
         sys.exit(1)
 
-    if args.list_files:
-        total_chars = 0
-        print(f"Matched {len(chunks)} target(s):")
-        for name, txt in chunks:
-            total_chars += len(txt)
-            print(f"  - {name} ({len(txt)} chars)")
-        print(f"Total: {total_chars} chars (budget: {args.max_chars} chars)")
-        sys.exit(0)
+    return items
 
-    max_chars = args.max_chars
-    included_parts = []
-    included_labels = []
-    skipped_labels = []
-    used = 0
 
-    for name, txt in chunks:
-        block = f"=== FILE: {name} ===\n{txt}"
-        if used + len(block) <= max_chars:
-            included_parts.append(block)
-            included_labels.append(name)
-            used += len(block) + 2
-        elif not included_parts:
-            # Always include at least the first file, truncated to max_chars
-            included_parts.append(block[:max_chars] + "\n... [TRUNCATED]")
-            included_labels.append(name)
-            used = max_chars
+def _build_review_chunks(items, chunk_chars, no_chunk=False, max_chunks=24):
+    """Pack and/or split collected items into review chunks fitting chunk_chars."""
+    if no_chunk:
+        included_parts = []
+        included_files = []
+        skipped_files = []
+        used = 0
+
+        for name, txt in items:
+            block = f"=== FILE: {name} ===\n{txt}"
+            if used + len(block) <= chunk_chars:
+                included_parts.append(block)
+                included_files.append(name)
+                used += len(block) + 2
+            else:
+                skipped_files.append(name)
+
+        if not included_parts and items:
+            first_name, first_txt = items[0]
+            first_block = f"=== FILE: {first_name} ===\n{first_txt}"
+            included_parts.append(first_block[:chunk_chars] + "\n... [TRUNCATED]")
+            included_files.append(first_name)
+            skipped_files = [lbl for lbl in skipped_files if lbl != first_name]
             print(
-                f"[info] Large input ({len(block)} chars), truncated to {max_chars} chars to fit context."
+                f"[info] Large input ({len(first_block)} chars), truncated to {chunk_chars} chars (--no-chunk)."
             )
-        else:
-            skipped_labels.append(name)
 
-    if skipped_labels:
-        print(
-            f"[info] Context budget ({max_chars} chars) reached: skipped {len(skipped_labels)} file(s): "
-            f"{', '.join(skipped_labels[:8])}{'...' if len(skipped_labels) > 8 else ''}"
+        if skipped_files:
+            print(
+                f"[info] Context budget ({chunk_chars} chars) reached (--no-chunk): skipped {len(skipped_files)} file(s): "
+                f"{', '.join(skipped_files[:8])}{'...' if len(skipped_files) > 8 else ''}"
+            )
+            print("       Omit --no-chunk to enable automatic parallel chunking, or use --ext / --max-chars.")
+
+        label = ", ".join(included_files) if len(included_files) <= 3 else (
+            f"{included_files[0]}, {included_files[1]} (+{len(included_files) - 2} more)"
         )
-        print("       Use --ext (e.g. --ext py) or --max-chars to adjust.")
+        single = {
+            "label": label,
+            "files": included_files,
+            "text": "\n\n".join(included_parts),
+            "partial_file": False,
+        }
+        return [single], included_files, skipped_files, 0
 
-    return "\n\n".join(included_parts), included_labels
+    chunks = []
+    cur_parts = []
+    cur_files = []
+    cur_used = 0
+
+    def _flush():
+        nonlocal cur_parts, cur_files, cur_used
+        if not cur_parts:
+            return
+        if len(cur_files) <= 3:
+            lbl = ", ".join(cur_files)
+        else:
+            lbl = f"{cur_files[0]}, {cur_files[1]} (+{len(cur_files) - 2} more)"
+        chunks.append({
+            "label": lbl,
+            "files": list(cur_files),
+            "text": "\n\n".join(cur_parts),
+            "partial_file": False,
+        })
+        cur_parts = []
+        cur_files = []
+        cur_used = 0
+
+    for name, txt in items:
+        block = f"=== FILE: {name} ===\n{txt}"
+        if len(block) > chunk_chars:
+            chunks.extend(_split_large_item(name, txt, chunk_chars))
+        else:
+            if cur_parts and cur_used + len(block) > chunk_chars:
+                _flush()
+            cur_parts.append(block)
+            cur_files.append(name)
+            cur_used += len(block) + 2
+
+    _flush()
+
+    omitted_chunk_count = 0
+    if max_chunks and max_chunks > 0 and len(chunks) > max_chunks:
+        omitted_chunk_count = len(chunks) - max_chunks
+        chunks = chunks[:max_chunks]
+
+    included_files = []
+    seen_inc = set()
+    for ch in chunks:
+        for fname in ch["files"]:
+            if fname not in seen_inc:
+                seen_inc.add(fname)
+                included_files.append(fname)
+
+    skipped_files = [name for name, _ in items if name not in seen_inc]
+    return chunks, included_files, skipped_files, omitted_chunk_count
+
+
+def _synthesize_findings(cfg, synth_rev, findings_blocks, omitted_rule, ground_truth="", stream_final=True):
+    """Merge review findings into one deduplicated, ground-truth-verified severity-ranked report."""
+    synth_ctx = synth_rev.get("ctx", 8192)
+    synth_budget = max(8000, int(max(2048, synth_ctx - 3000) * 3.0))
+    gt_rule = (
+        "- A GROUND-TRUTH VERIFICATION section (actual file outlines and verbatim code excerpts around cited lines) is provided.\n"
+        "- Cross-check EVERY claim against the ground truth: IMMEDIATELY DISCARD any finding that contradicts the actual code or file outline "
+        "(e.g. claiming a method/function is missing when it exists in the outline, misquoting what a line does, or citing an out-of-range line).\n"
+        if ground_truth
+        else ""
+    )
+    synth_sys = (
+        "You are a skeptical lead developer performing final verification on draft code reviews. "
+        "Merge ONLY verified, concrete issues into one concise, deduplicated summary grouped under "
+        "#### CRITICAL, #### IMPORTANT, and #### SUGGESTIONS.\n"
+        "Rules:\n"
+        f"{omitted_rule}"
+        f"{gt_rule}"
+        "- Discard false positives, speculative claims, unrequested HTTP methods (e.g. missing HEAD/PUT/DELETE), "
+        "generic logging-vs-print/stderr nitpicks, broad-except nitpicks without a concrete failure mode, "
+        "style/comment/docstring requests, and invalid syntax suggestions (such as comments in JSON).\n"
+        "- Prefix every kept bullet with the exact filename and line number: `- **<filename>** (Line N): ...`.\n"
+        "- Prefer an empty section or stating 'No concrete bugs were found.' over keeping any weak or unverified claim."
+    )
+
+    gt_block = f"\n\n{ground_truth}" if ground_truth else ""
+    findings_budget = max(4000, synth_budget - len(gt_block))
+    merged = "\n\n".join(findings_blocks)
+    if len(merged) > findings_budget and len(findings_blocks) > 1:
+        # Intermediate batch compaction when many chunks produced large raw reviews
+        batches = []
+        cur = []
+        cur_len = 0
+        for blk in findings_blocks:
+            if cur and cur_len + len(blk) > findings_budget:
+                batches.append("\n\n".join(cur))
+                cur = []
+                cur_len = 0
+            cur.append(blk)
+            cur_len += len(blk) + 2
+        if cur:
+            batches.append("\n\n".join(cur))
+
+        if len(batches) > 1:
+            rurl = router_url(cfg)
+            compacted = []
+            for b_idx, batch_txt in enumerate(batches, 1):
+                print(
+                    f"  [synth] Compacting batch {b_idx}/{len(batches)} on {synth_rev['node']} ({synth_rev['target']})...",
+                    flush=True,
+                )
+                payload = {
+                    "model": synth_rev["target"],
+                    "messages": [
+                        {"role": "system", "content": synth_sys},
+                        {"role": "user", "content": f"{batch_txt}{gt_block}"},
+                    ],
+                    "options": {"temperature": 0.1},
+                    "stream": False,
+                    "think": False,
+                }
+                body, _, _ = http_post_json(f"{rurl}/api/chat", payload, timeout=300.0)
+                content = ((body.get("message") or {}).get("content") or "").strip()
+                if content:
+                    compacted.append(f"### Compacted batch {b_idx}\n{content}")
+            if compacted:
+                merged = "\n\n".join(compacted)
+
+    user_content = (
+        f"=== DRAFT REVIEWS TO VERIFY & MERGE ===\n{merged}\n\n"
+        f"=== GROUND-TRUTH VERIFICATION CONTEXT ===\n{ground_truth}"
+        if ground_truth
+        else merged
+    )
+
+    if not stream_final:
+        rurl = router_url(cfg)
+        payload = {
+            "model": synth_rev["target"],
+            "messages": [
+                {"role": "system", "content": synth_sys},
+                {"role": "user", "content": user_content},
+            ],
+            "options": {"temperature": 0.1},
+            "stream": False,
+            "think": False,
+        }
+        body, _, _ = http_post_json(f"{rurl}/api/chat", payload, timeout=300.0)
+        return ((body.get("message") or {}).get("content") or "").strip()
+
+    return stream_chat(
+        cfg,
+        synth_rev["target"],
+        [
+            {"role": "system", "content": synth_sys},
+            {"role": "user", "content": user_content},
+        ],
+        think=False,
+    )
 
 
 def cmd_review(args):
-    code_text, labels = _collect_review_input(args)
+    items = _collect_review_items(args)
+
+    if args.list_files:
+        preview_budget = args.chunk_size or args.max_chars or (28000 if args.no_chunk else 18000)
+        chunks, _, skipped_files, omitted_chunks = _build_review_chunks(
+            items, preview_budget, no_chunk=args.no_chunk, max_chunks=args.max_chunks
+        )
+        total_chars = sum(len(txt) for _, txt in items)
+        print(f"Matched {len(items)} target(s) ({total_chars} chars total):")
+        for name, txt in items:
+            print(f"  - {name} ({len(txt)} chars)")
+        mode_str = "single-shot (--no-chunk)" if args.no_chunk else f"{len(chunks)} chunk(s) @ ~{preview_budget} chars/chunk"
+        print(f"\nReview plan: {mode_str}")
+        if not args.no_chunk:
+            for idx, ch in enumerate(chunks, 1):
+                print(f"  [{idx}/{len(chunks)}] {ch['label']} ({len(ch['text'])} chars)")
+            if omitted_chunks:
+                print(f"  [cap] {omitted_chunks} additional chunk(s) omitted by --max-chunks {args.max_chunks} (use --max-chunks 0 for unlimited)")
+        if skipped_files:
+            print(f"  [skipped] {', '.join(skipped_files)}")
+        sys.exit(0)
+
     cfg = load_config()
     rurl = router_url(cfg)
     if not http_is_up(f"{rurl}/health"):
@@ -1546,35 +2014,66 @@ def cmd_review(args):
         print("Error: no reachable machine available for review.")
         sys.exit(1)
 
-    n = len(reviewers)
-    print(f"=== DYNAMIC REVIEW ({n} active node{'s' if n > 1 else ''}) ===")
-    print(f"Target(s): {', '.join(labels)}")
+    chunk_chars = _compute_chunk_budget(
+        reviewers,
+        explicit_chunk_size=args.chunk_size,
+        explicit_max_chars=args.max_chars,
+        no_chunk=args.no_chunk,
+    )
+    chunks, labels, skipped_labels, omitted_chunks = _build_review_chunks(
+        items, chunk_chars, no_chunk=args.no_chunk, max_chunks=args.max_chunks
+    )
 
-    tasks = []
-    for idx, rev in enumerate(reviewers):
-        if n == 1:
-            lens_title, lens_desc = (
-                "Full audit",
-                "critical bugs, security, edge cases, architecture, and maintainability",
-            )
-        else:
-            lens_title, lens_desc = REVIEW_LENSES[idx % len(REVIEW_LENSES)]
-        extra = f"\nAdditional requested focus: {args.focus}" if args.focus else ""
-        sys_prompt = (
+    n = len(reviewers)
+    chunked_mode = len(chunks) > 1
+    mode_label = f"CHUNKED ({len(chunks)} chunks @ {chunk_chars} chars)" if chunked_mode else "SINGLE-CHUNK MULTI-LENS"
+    print(f"=== DYNAMIC REVIEW ({n} active node{'s' if n > 1 else ''} | {mode_label}) ===")
+    print(f"Target(s): {', '.join(labels)}")
+    if omitted_chunks:
+        print(
+            f"[info] Chunk cap (--max-chunks {args.max_chunks}) reached: {omitted_chunks} chunk(s) omitted "
+            "(use --max-chunks 0 for unlimited or --ext to filter)."
+        )
+    if skipped_labels:
+        print(
+            f"[info] Skipped {len(skipped_labels)} file(s): "
+            f"{', '.join(skipped_labels[:8])}{'...' if len(skipped_labels) > 8 else ''}"
+        )
+
+    omitted_rule = ""
+    if skipped_labels or omitted_chunks or chunked_mode:
+        parts_note = []
+        if chunked_mode:
+            parts_note.append("each prompt shows only one slice/chunk of the codebase")
+        if skipped_labels:
+            omitted_preview = ", ".join(skipped_labels[:12])
+            if len(skipped_labels) > 12:
+                omitted_preview += f", ... (+{len(skipped_labels) - 12} more)"
+            parts_note.append(f"omitted files: {omitted_preview}")
+        detail = "; ".join(parts_note)
+        omitted_rule = (
+            f"- IMPORTANT: This is a PARTIAL codebase snapshot ({detail}). "
+            "NEVER claim that functions, imports, CLI commands, or features are missing or unimplemented just because they are not shown in this slice.\n"
+        )
+
+    extra = f"\nAdditional requested focus: {args.focus}" if args.focus else ""
+
+    def _make_sys_prompt(lens_title, lens_desc):
+        return (
             "You are a disciplined senior code reviewer. "
             f"Primary focus: {lens_title} ({lens_desc}).{extra}\n"
             "Rules:\n"
-            "- List up to 5 real, concrete, verifiable bugs, crashes, security issues, or logic errors.\n"
-            "- Do NOT invent nitpicks, comment/docstring requests, or invalid syntax suggestions "
-            "(for example, NEVER suggest adding comments to .json files).\n"
-            "- Format every finding strictly as: `- **<exact_filename>** (Line N): [CRITICAL|IMPORTANT|SUGGESTION] <issue> — <fix>`.\n"
-            "- If no real issues exist, write one short sentence confirming the code looks solid."
+            f"{omitted_rule}"
+            "- Report ONLY high-confidence, verifiable bugs, crashes, race conditions, resource leaks, or security flaws actually present in the shown lines.\n"
+            "- If no concrete bugs exist in this slice, reply ONLY with: `No concrete bugs found.` (do NOT pad with weak findings).\n"
+            "- NEVER report: (a) missing HTTP methods/endpoints/functions listed in the file outline or unrequested by the code, "
+            "(b) using print/sys.stderr instead of the logging module, (c) broad exception handling unless it causes a specific bug, "
+            "(d) style, comment, docstring, or type-hint nitpicks, or invalid syntax suggestions (such as comments in .json files).\n"
+            "- Every finding MUST accurately match the exact code at the cited line number.\n"
+            "- Format every finding strictly as: `- **<exact_filename>** (Line N): [CRITICAL|IMPORTANT|SUGGESTION] <issue> — <fix>`."
         )
-        tasks.append((rev, lens_title, sys_prompt))
-        print(f"  - {rev['node']:10s} | {rev['target']:16s} ({rev['model']}) -> {lens_title}")
-    print("\nRunning reviews in parallel...", flush=True)
 
-    def _run_one(rev, lens_title, sys_prompt):
+    def _run_one(rev, lens_title, sys_prompt, chunk_text, chunk_label="", chunk_idx=0):
         t0 = time.time()
         opts = {"temperature": 0.1}
         if args.max_tokens is not None:
@@ -1583,7 +2082,7 @@ def cmd_review(args):
             "model": rev["target"],
             "messages": [
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": f"Review the following code:\n\n{code_text}"},
+                {"role": "user", "content": f"Review the following code:\n\n{chunk_text}"},
             ],
             "options": opts,
             "stream": False,
@@ -1611,9 +2110,12 @@ def cmd_review(args):
         return {
             "node": rev["node"],
             "target": rev["target"],
+            "ctx": rev.get("ctx", 8192),
             "backend": backend,
             "model": model,
             "lens": lens_title,
+            "chunk_idx": chunk_idx,
+            "chunk_label": chunk_label,
             "content": content,
             "tokens": eval_c,
             "tps": tps,
@@ -1621,23 +2123,113 @@ def cmd_review(args):
         }
 
     results = []
-    with ThreadPoolExecutor(max_workers=n) as pool:
-        fut_map = {
-            pool.submit(_run_one, rev, lt, sp): (rev, lt)
-            for rev, lt, sp in tasks
-        }
-        for fut in as_completed(fut_map):
-            rev, lt = fut_map[fut]
-            try:
-                res = fut.result()
-                results.append(res)
-                print(
-                    f"  [OK] {res['node']:10s} ({res['target']}) | {res['lens']} | "
-                    f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
-                    flush=True,
+    if not chunked_mode:
+        single_chunk = chunks[0]
+        tasks = []
+        for idx, rev in enumerate(reviewers):
+            if n == 1:
+                lens_title, lens_desc = (
+                    "Full audit",
+                    "critical bugs, security, edge cases, architecture, and maintainability",
                 )
-            except Exception as exc:
-                print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
+            else:
+                lens_title, lens_desc = REVIEW_LENSES[idx % len(REVIEW_LENSES)]
+            sys_prompt = _make_sys_prompt(lens_title, lens_desc)
+            tasks.append((rev, lens_title, sys_prompt))
+            print(f"  - {rev['node']:10s} | {rev['target']:16s} ({rev['model']}, ctx={rev['ctx']}) -> {lens_title}")
+        print("\nRunning reviews in parallel...", flush=True)
+
+        with ThreadPoolExecutor(max_workers=n) as pool:
+            fut_map = {
+                pool.submit(_run_one, rev, lt, sp, single_chunk["text"], single_chunk["label"], idx): (rev, lt)
+                for idx, (rev, lt, sp) in enumerate(tasks)
+            }
+            for fut in as_completed(fut_map):
+                rev, lt = fut_map[fut]
+                try:
+                    res = fut.result()
+                    results.append(res)
+                    print(
+                        f"  [OK] {res['node']:10s} ({res['target']}) | {res['lens']} | "
+                        f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
+        results.sort(key=lambda r: r["chunk_idx"])
+    else:
+        for rev in reviewers:
+            print(f"  - {rev['node']:10s} | {rev['target']:16s} ({rev['model']}, ctx={rev['ctx']}) [worker]")
+        print(f"\nDispatching {len(chunks)} chunks across {n} node(s) (dynamic work-stealing)...", flush=True)
+
+        full_lens_title = "Full audit"
+        full_lens_desc = "critical bugs, security, edge cases, architecture, and maintainability"
+        sys_prompt = _make_sys_prompt(full_lens_title, full_lens_desc)
+
+        # Shared work queue with per-node dynamic stealing and single-retry failover
+        pending = [
+            {"idx": idx, "chunk": ch, "attempts": 0, "avoid_node": None}
+            for idx, ch in enumerate(chunks)
+        ]
+        cond = threading.Condition()
+        live_workers = [n]
+        completed_count = [0]
+        total_chunks = len(chunks)
+
+        def _worker(rev):
+            my_node = rev["node"]
+            while True:
+                job = None
+                with cond:
+                    while True:
+                        pick_pos = None
+                        for pos, cand in enumerate(pending):
+                            if cand["avoid_node"] != my_node:
+                                pick_pos = pos
+                                break
+                        if pick_pos is not None:
+                            job = pending.pop(pick_pos)
+                            break
+                        if not pending or live_workers[0] <= 1:
+                            live_workers[0] -= 1
+                            cond.notify_all()
+                            return
+                        # Only chunks avoiding this node remain; let another healthy worker grab them
+                        cond.wait(timeout=0.5)
+
+                ch = job["chunk"]
+                try:
+                    res = _run_one(rev, ch["label"], sys_prompt, ch["text"], ch["label"], job["idx"])
+                    with cond:
+                        results.append(res)
+                        completed_count[0] += 1
+                        done_n = completed_count[0]
+                    print(
+                        f"  [{done_n}/{total_chunks}] [OK] {res['node']:10s} ({res['target']}) | {ch['label']} | "
+                        f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    requeued = False
+                    with cond:
+                        if job["attempts"] == 0 and live_workers[0] > 1:
+                            job["attempts"] = 1
+                            job["avoid_node"] = my_node
+                            pending.append(job)
+                            cond.notify_all()
+                            requeued = True
+                    suffix = " -> re-queued to another node" if requeued else ""
+                    print(
+                        f"  [ERR] {my_node:10s} ({rev['target']}) | {ch['label']}: {exc}{suffix}",
+                        flush=True,
+                    )
+
+        with ThreadPoolExecutor(max_workers=n) as pool:
+            futs = [pool.submit(_worker, rev) for rev in reviewers]
+            for fut in futs:
+                fut.result()
+
+        results.sort(key=lambda r: r["chunk_idx"])
 
     if not results:
         print("No review completed successfully.")
@@ -1654,39 +2246,49 @@ def cmd_review(args):
         final_report = "\n\n".join(parts)
 
     if len(results) >= 2 and not args.no_synth:
-        fastest = max(results, key=lambda r: r["tps"])
-        synth_target = fastest["target"]
-        merged_inputs = "\n\n".join(
-            f"### Review from {r['node']} ({r['model']}) — Focus: {r['lens']}\n{r['content']}"
-            for r in results
+        # Prefer a synthesizer with >=16k context among the fastest responsive nodes
+        best_by_target = {}
+        for r in results:
+            prev = best_by_target.get(r["target"])
+            if prev is None or r["tps"] > prev["tps"]:
+                best_by_target[r["target"]] = r
+        synth_rev = max(
+            best_by_target.values(),
+            key=lambda r: (r.get("ctx", 8192) >= 16384, r["tps"]),
         )
+        findings_blocks = [
+            (
+                f"### Chunk {r['chunk_idx'] + 1} ({r['chunk_label']}) — via {r['node']} ({r['model']})\n{r['content']}"
+                if chunked_mode
+                else f"### Review from {r['node']} ({r['model']}) — Focus: {r['lens']}\n{r['content']}"
+            )
+            for r in results
+        ]
+        synth_title = "CHUNKED SYNTHESIS" if chunked_mode else "MULTI-NODE SYNTHESIS"
+        gt_budget = max(2500, min(6000, int(max(2048, synth_rev.get("ctx", 8192) - 4000) * 1.2)))
+        ground_truth = _build_ground_truth_context(items, findings_blocks, max_chars=gt_budget)
         print(
-            f"\n================ MULTI-NODE SYNTHESIS (via {fastest['node']} / {synth_target}) ================",
+            f"\n================ {synth_title} (via {synth_rev['node']} / {synth_rev['target']}) ================",
             flush=True,
         )
-        final_report = stream_chat(
+        final_report = _synthesize_findings(
             cfg,
-            synth_target,
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a skeptical lead developer. Merge the independent code reviews below into one concise, "
-                        "deduplicated summary grouped under #### CRITICAL, #### IMPORTANT, and #### SUGGESTIONS.\n"
-                        "Rules:\n"
-                        "- Discard false positives, style/comment nitpicks, and invalid suggestions (such as comments in JSON).\n"
-                        "- Prefix every bullet with the exact filename and line number: `- **<filename>** (Line N): ...`.\n"
-                        "- If no real issues remain after filtering, state briefly that no concrete bugs were found."
-                    ),
-                },
-                {"role": "user", "content": merged_inputs},
-            ],
-            think=False,
+            synth_rev,
+            findings_blocks,
+            omitted_rule,
+            ground_truth=ground_truth,
+            stream_final=True,
         )
 
     if final_report:
         ensure_dirs()
-        header_meta = f"# Review base: {os.getcwd()}\n# Review targets: {', '.join(labels)}\n\n"
+        header_lines = [
+            f"# Review base: {os.getcwd()}",
+            f"# Review targets: {', '.join(labels)}",
+        ]
+        if skipped_labels:
+            header_lines.append(f"# Review skipped: {', '.join(skipped_labels)}")
+        header_meta = "\n".join(header_lines) + "\n\n"
         last_review_path = os.path.join(RUN_DIR, "last-review.md")
         with open(last_review_path, "w", encoding="utf-8") as f:
             f.write(f"{header_meta}{final_report.strip()}\n")
@@ -2067,7 +2669,9 @@ def cmd_fix(args):
     guidance_body = "\n".join(
         line
         for line in guidance.splitlines()
-        if not line.startswith("# Review base:") and not line.startswith("# Review targets:")
+        if not line.startswith("# Review base:")
+        and not line.startswith("# Review targets:")
+        and not line.startswith("# Review skipped:")
     )
 
     all_patches = []
@@ -2300,8 +2904,30 @@ def build_parser():
     p_rev.add_argument("files", nargs="*", help="File(s) or directory(ies) to review (or '-' for stdin)")
     p_rev.add_argument("--diff", action="store_true", help="Review current git diff")
     p_rev.add_argument("--ext", nargs="+", help="Filter directory files by extension (e.g. --ext py sh)")
-    p_rev.add_argument("--max-chars", type=int, default=28000, help="Max total input characters (default: 28000)")
-    p_rev.add_argument("--list-files", action="store_true", help="Preview matched files and exit without calling models")
+    p_rev.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Target characters per review chunk (default: auto-sized from active reviewers' num_ctx)",
+    )
+    p_rev.add_argument(
+        "--max-chunks",
+        type=int,
+        default=24,
+        help="Maximum number of chunks to dispatch in chunked mode (0 = unlimited, default: 24)",
+    )
+    p_rev.add_argument(
+        "--no-chunk",
+        action="store_true",
+        help="Disable automatic chunking and truncate/skip to a single prompt",
+    )
+    p_rev.add_argument(
+        "--max-chars",
+        type=int,
+        default=None,
+        help="Legacy alias for --chunk-size (or single-prompt budget with --no-chunk)",
+    )
+    p_rev.add_argument("--list-files", action="store_true", help="Preview matched files and chunk plan without calling models")
     p_rev.add_argument("--roles", nargs="+", help="Force specific roles or <node>/<model> targets")
     p_rev.add_argument("--deep", action="store_true", help="Prefer larger models (14B+) even if slower")
     p_rev.add_argument("--max-tokens", type=int, default=None, help="Optional max output tokens per review (default: unlimited)")
