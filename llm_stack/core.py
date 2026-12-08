@@ -31,7 +31,7 @@ OLLAMA_BIN = (
 )
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover", "fastest")
+VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover", "fastest", "smart")
 
 
 def ensure_dirs():

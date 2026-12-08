@@ -1,0 +1,243 @@
+"""Unit tests for smart cache-aware routing, VRAM swap penalty, sticky wait, and OpenCode 7-agent mapping."""
+
+import json
+import os
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+import router
+from llm_stack import opencode
+
+
+class TestSmartRouting(unittest.TestCase):
+    def setUp(self):
+        router._metrics.clear()
+        router._in_flight.clear()
+        router._rr_counters.clear()
+        router._unhealthy_until.clear()
+        router._recent_requests.clear()
+        router._vram_loaded.clear()
+        router._prefix_affinity.clear()
+
+        self.cfg = {
+            "default_backend": "local",
+            "backends": {
+                "local": {"url": "http://127.0.0.1:11434", "enabled": True, "max_concurrency": 1, "vram_constrained": True},
+                "lou": {"url": "http://127.0.0.1:11435", "enabled": True, "max_concurrency": 1, "vram_constrained": True},
+                "nwi": {"url": "http://127.0.0.1:11436", "enabled": True, "max_concurrency": 1, "vram_constrained": False},
+            },
+            "roles": {
+                "chat-general": {
+                    "backend": "local",
+                    "model": "qwen3:8b-16k",
+                    "options": {"num_ctx": 16384},
+                    "capabilities": ["tools"],
+                    "params_b": 8.2,
+                    "tier": "agent",
+                },
+                "reasoner": {
+                    "backend": "local",
+                    "model": "deepseek-r1:8b-16k",
+                    "options": {"num_ctx": 16384},
+                    "capabilities": ["reasoner"],
+                    "params_b": 8.2,
+                    "tier": "agent",
+                },
+                "lou-coder": {
+                    "backend": "lou",
+                    "model": "qwen2.5-coder:7b-8k",
+                    "options": {"num_ctx": 8192},
+                    "capabilities": ["tools", "coder"],
+                    "params_b": 7.6,
+                    "tier": "coder",
+                },
+                "lou-fast": {
+                    "backend": "lou",
+                    "model": "qwen3:4b-8k",
+                    "options": {"num_ctx": 8192},
+                    "capabilities": ["tools"],
+                    "params_b": 4.0,
+                    "tier": "fast",
+                },
+                "nwi-deep": {
+                    "backend": "nwi",
+                    "model": "glm-4.7-flash:16k",
+                    "options": {"num_ctx": 16384},
+                    "capabilities": ["tools"],
+                    "params_b": 30.0,
+                    "tier": "deep",
+                },
+            },
+            "pools": {
+                "auto": {
+                    "strategy": "smart",
+                    "targets": ["chat-general", "reasoner", "lou-coder", "lou-fast", "nwi-deep"],
+                }
+            },
+        }
+
+    def test_hard_context_filter_excludes_8k_for_11k_prompt(self):
+        # 33,000 chars -> ~11,000 tokens (> 8192 - 1024), must never route to lou (8k)
+        big_msg = "x" * 33000
+        req_info = router._inspect_request({"messages": [{"role": "user", "content": big_msg}]})
+        self.assertGreaterEqual(req_info["est_tokens"], 10000)
+        cands, pname, reasons, _, err = router.resolve_candidates_detailed(self.cfg, "auto", req_info=req_info)
+        self.assertIsNone(err)
+        self.assertEqual(pname, "auto")
+        # Top candidates must have 16k ctx (local or nwi), never lou (8k)
+        self.assertIn(cands[0][0], ("local", "nwi"))
+        self.assertIn("ctx>=16384", reasons[(cands[0][0], cands[0][2])])
+
+    def test_hard_tools_filter_excludes_non_tool_reasoner(self):
+        body = {
+            "messages": [{"role": "user", "content": "Read router.py and inspect it"}],
+            "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
+        }
+        req_info = router._inspect_request(body)
+        self.assertTrue(req_info["has_tools"])
+        cands, _, reasons, _, err = router.resolve_candidates_detailed(self.cfg, "auto", req_info=req_info)
+        self.assertIsNone(err)
+        self.assertNotEqual(cands[0][2], "deepseek-r1:8b-16k")
+        self.assertEqual(reasons[("local", "deepseek-r1:8b-16k")], "smart-fallback")
+
+    def test_kv_prefix_affinity_sticks_across_turns(self):
+        turn1 = {
+            "messages": [
+                {"role": "system", "content": "You are OpenCode coding assistant."},
+                {"role": "user", "content": "Let us refactor router.py cleanly."},
+            ]
+        }
+        turn2 = {
+            "messages": turn1["messages"] + [
+                {"role": "assistant", "content": "Sure, reading router.py..."},
+                {"role": "user", "content": "Now update resolve_candidates too."},
+            ]
+        }
+        info1 = router._inspect_request(turn1)
+        info2 = router._inspect_request(turn2)
+        self.assertIsNotNone(info1["prefix_hash"])
+        self.assertEqual(info1["prefix_hash"], info2["prefix_hash"])
+
+        # Record that turn1 landed on nwi:glm-4.7-flash:16k
+        router._record_prefix_affinity(info1["prefix_hash"], "nwi", "glm-4.7-flash:16k")
+        cands, _, reasons, _, err = router.resolve_candidates_detailed(self.cfg, "auto", req_info=info2)
+        self.assertIsNone(err)
+        self.assertEqual((cands[0][0], cands[0][2]), ("nwi", "glm-4.7-flash:16k"))
+        self.assertIn("kv-hit", reasons[("nwi", "glm-4.7-flash:16k")])
+
+    def test_vram_swap_penalty_prefers_warm_model(self):
+        # lou already has qwen2.5-coder:7b-8k warm in VRAM; local has an unrelated model loaded
+        router._vram_loaded["local"] = {"other-model:8b"}
+        router._vram_loaded["lou"] = {"qwen2.5-coder:7b-8k"}
+        body = {"messages": [{"role": "user", "content": "```python\ndef f(x): return x + 1\n```\nFix edge case"}]}
+        req_info = router._inspect_request(body)
+        cands, _, reasons, _, err = router.resolve_candidates_detailed(self.cfg, "auto", req_info=req_info)
+        self.assertIsNone(err)
+        self.assertEqual((cands[0][0], cands[0][2]), ("lou", "qwen2.5-coder:7b-8k"))
+        self.assertIn("warm", reasons[("lou", "qwen2.5-coder:7b-8k")])
+        self.assertIn("swap-pen", reasons[("local", "qwen3:8b-16k")])
+
+    def test_concurrency_saturation_triggers_spillover_and_sticky_wait(self):
+        body = {"messages": [{"role": "user", "content": "```python\npass\n```"}]}
+        req_info = router._inspect_request(body)
+        router._record_prefix_affinity(req_info["prefix_hash"], "local", "qwen3:8b-16k")
+        router._vram_loaded["local"] = {"qwen3:8b-16k"}
+
+        # Saturate local (max_concurrency=1)
+        router._acquire_backend("local")
+        try:
+            cands, _, reasons, sticky_target, err = router.resolve_candidates_detailed(self.cfg, "auto", req_info=req_info)
+            self.assertIsNone(err)
+            # While saturated, spillover candidate leads AND sticky_target points to local
+            self.assertNotEqual(cands[0][0], "local")
+            self.assertEqual(sticky_target, ("local", 1))
+            self.assertIn("busy", reasons[("local", "qwen3:8b-16k")])
+
+            # Verify 2A _wait_for_backend_slot wakes promptly when backend releases
+            def _release_soon():
+                time.sleep(0.08)
+                router._release_backend("local")
+
+            t = threading.Thread(target=_release_soon)
+            t.start()
+            t0 = time.monotonic()
+            freed = router._wait_for_backend_slot("local", 1, timeout_s=1.0)
+            elapsed = time.monotonic() - t0
+            t.join()
+            self.assertTrue(freed)
+            self.assertLess(elapsed, 0.5)
+        finally:
+            router._in_flight.clear()
+
+
+class TestOpenCodeSevenAgentIntegration(unittest.TestCase):
+    def test_local_and_hybrid_opencode_wiring(self):
+        cfg = {
+            "router_host": "127.0.0.1",
+            "router_port": 11400,
+            "backends": {
+                "local": {"url": "http://127.0.0.1:11434", "enabled": True},
+                "lou": {"url": "http://127.0.0.1:11435", "enabled": True},
+                "nwi": {"url": "http://127.0.0.1:11436", "enabled": True},
+            },
+            "roles": {
+                "chat-general": {"backend": "local", "model": "qwen3:8b-16k", "options": {"num_ctx": 16384}},
+                "lou-coder": {"backend": "lou", "model": "qwen2.5-coder:7b-8k", "options": {"num_ctx": 8192}},
+                "nwi-deep": {"backend": "nwi", "model": "glm-4.7-flash:16k", "options": {"num_ctx": 16384}},
+            },
+            "pools": {
+                "auto": {"strategy": "smart", "targets": ["chat-general", "lou-coder", "nwi-deep"]},
+                "auto-agent": {"strategy": "failover", "targets": ["chat-general", "nwi-deep"]},
+                "auto-code": {"strategy": "fastest", "targets": ["chat-general", "lou-coder"]},
+                "auto-architect": {"strategy": "failover", "targets": ["nwi-deep", "chat-general"]},
+                "auto-explore": {"strategy": "fastest", "targets": ["lou-coder", "chat-general"]},
+                "auto-compaction": {"strategy": "failover", "targets": ["nwi-deep", "chat-general"]},
+                "auto-fast": {"strategy": "least-busy", "targets": ["lou-coder", "chat-general"]},
+            },
+        }
+        models = opencode._build_opencode_models(cfg)
+        # Smart pool 'auto' safely advertises max(ctxs) = 16384
+        self.assertEqual(models["auto"]["limit"]["context"], 16384)
+        # Non-smart pool 'auto-code' conservatively advertises min(ctxs) = 8192
+        self.assertEqual(models["auto-code"]["limit"]["context"], 8192)
+
+        with tempfile.TemporaryDirectory() as td:
+            args = types.SimpleNamespace(
+                config_dir=td, model=None, small_model=None, plan_model=None,
+                keep_default_model=False, hybrid=False, local_primary=False,
+                no_agents=False, no_commands=False, no_skill=False,
+                no_permissions=False, reset_permissions=False, no_reload=True, dry_run=False,
+            )
+            with mock.patch.object(opencode, "load_config", return_value=cfg):
+                opencode.cmd_opencode_init(args)
+
+            with open(os.path.join(td, "opencode.json"), encoding="utf-8") as f:
+                oc = json.load(f)
+            self.assertEqual(oc["model"], "llm-stack/auto")
+            self.assertEqual(oc["small_model"], "llm-stack/auto-fast")
+            self.assertEqual(oc["agent"]["plan"]["model"], "llm-stack/auto-architect")
+            self.assertEqual(oc["agent"]["explore"]["model"], "llm-stack/auto-explore")
+            self.assertEqual(oc["agent"]["general"]["model"], "llm-stack/auto-code")
+            self.assertEqual(oc["agent"]["compaction"]["model"], "llm-stack/auto-compaction")
+            self.assertEqual(oc["agent"]["summary"]["model"], "llm-stack/auto-fast")
+
+            # Now test automatic Hybrid mode when a cloud primary model is configured
+            oc["model"] = "anthropic/claude-sonnet-4"
+            with open(os.path.join(td, "opencode.json"), "w", encoding="utf-8") as f:
+                json.dump(oc, f)
+            with mock.patch.object(opencode, "load_config", return_value=cfg):
+                opencode.cmd_opencode_init(args)
+            with open(os.path.join(td, "opencode.json"), encoding="utf-8") as f:
+                oc_hyb = json.load(f)
+            self.assertEqual(oc_hyb["model"], "anthropic/claude-sonnet-4")
+            self.assertEqual(oc_hyb["small_model"], "llm-stack/auto-fast")
+            self.assertEqual(oc_hyb["agent"]["explore"]["model"], "llm-stack/auto-explore")
+            self.assertEqual(oc_hyb["agent"]["compaction"]["model"], "llm-stack/auto-compaction")
+
+
+if __name__ == "__main__":
+    unittest.main()

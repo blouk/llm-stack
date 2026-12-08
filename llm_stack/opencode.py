@@ -37,13 +37,14 @@ def _build_opencode_models(cfg):
                 ctxs.append(ctx)
         if active == 0:
             continue
-        min_ctx = min(ctxs) if ctxs else 8192
         strategy = pinfo.get("strategy", "least-busy")
+        # Smart pools hard-filter candidates by prompt token estimate, so they safely expose max(ctxs)
+        pool_ctx = (max(ctxs) if strategy == "smart" else min(ctxs)) if ctxs else 8192
         models[pname] = {
             "name": f"[pool:{strategy}] {', '.join(targets)}",
             "limit": {
-                "context": min_ctx,
-                "output": min(4096, max(1024, min_ctx // 2)),
+                "context": pool_ctx,
+                "output": min(4096, max(1024, pool_ctx // 2)),
             },
         }
 
@@ -257,16 +258,22 @@ def cmd_opencode_init(args):
         sys.exit(1)
 
     primary_model = args.model or _pick_first_available(
-        ("auto-agent", "chat-general", "auto-code", "code-fast"), models
+        ("auto", "auto-agent", "chat-general", "auto-code", "code-fast"), models
     )
     small_model = args.small_model or _pick_first_available(
-        ("auto-fast", "lou-fast", "auto-agent", "chat-general"), models
+        ("auto-fast", "lou-fast", "auto-explore", "auto-agent", "chat-general"), models
     )
     plan_model = args.plan_model or _pick_first_available(
         ("auto-architect", "architect-14b", "nwi-glm", primary_model), models
     )
     coder_model = _pick_first_available(
-        ("auto-code", "code-fast", "lou-7b", primary_model), models
+        ("auto-code", "code-fast", "lou-coder", "lou-7b", primary_model), models
+    )
+    explore_model = _pick_first_available(
+        ("auto-explore", "auto-code", "auto-fast", primary_model), models
+    )
+    compaction_model = _pick_first_available(
+        ("auto-compaction", "auto-architect", "auto-agent", primary_model), models
     )
     # Prefer >=16k context for the interactive Review primary agent to avoid context truncation in OpenCode
     review_model = plan_model
@@ -317,9 +324,19 @@ def cmd_opencode_init(args):
     if args.keep_default_model:
         mode_desc = "preserved (--keep-default-model)"
     elif auto_hybrid:
-        # Hybrid mode: keep cloud primary orchestrator, offload small_model/titles + subagents + /review to local GPUs
+        # Hybrid mode: keep cloud primary orchestrator, offload title/summary/explore/compaction + subagents to local GPUs
         oc_cfg["small_model"] = f"llm-stack/{small_model}"
-        mode_desc = f"hybrid (primary={existing_primary or '(unset)'}, small=llm-stack/{small_model})"
+        agents_cfg = dict(oc_cfg.get("agent", {})) if isinstance(oc_cfg.get("agent"), dict) else {}
+        for ag_id, ag_model in (("explore", explore_model), ("summary", small_model)):
+            sub_cfg = dict(agents_cfg.get(ag_id, {})) if isinstance(agents_cfg.get(ag_id), dict) else {}
+            sub_cfg["model"] = f"llm-stack/{ag_model}"
+            agents_cfg[ag_id] = sub_cfg
+        if models[compaction_model]["limit"]["context"] >= 16384:
+            comp_cfg = dict(agents_cfg.get("compaction", {})) if isinstance(agents_cfg.get("compaction"), dict) else {}
+            comp_cfg["model"] = f"llm-stack/{compaction_model}"
+            agents_cfg["compaction"] = comp_cfg
+        oc_cfg["agent"] = agents_cfg
+        mode_desc = f"hybrid (primary={existing_primary or '(unset)'}, explore={explore_model}, small={small_model})"
     else:
         oc_cfg["model"] = f"llm-stack/{primary_model}"
         oc_cfg["small_model"] = f"llm-stack/{small_model}"
@@ -329,6 +346,17 @@ def cmd_opencode_init(args):
         if not getattr(args, "no_permissions", False):
             plan_cfg.setdefault("permission", {"edit": "deny"})
         agents_cfg["plan"] = plan_cfg
+
+        for ag_id, ag_model in (
+            ("explore", explore_model),
+            ("general", coder_model),
+            ("compaction", compaction_model),
+            ("summary", small_model),
+        ):
+            sub_cfg = dict(agents_cfg.get(ag_id, {})) if isinstance(agents_cfg.get(ag_id), dict) else {}
+            sub_cfg["model"] = f"llm-stack/{ag_model}"
+            agents_cfg[ag_id] = sub_cfg
+
         oc_cfg["agent"] = agents_cfg
         mode_desc = "local"
 
@@ -376,8 +404,11 @@ def cmd_opencode_init(args):
     print(f"  Provider baseURL : {router_url(cfg)}/v1 ({len(models)} models/pools)")
     if mode_desc == "local":
         print(f"  Default model    : llm-stack/{primary_model}")
-        print(f"  Small model      : llm-stack/{small_model}")
-        print(f"  Plan agent model : llm-stack/{plan_model}")
+        print(f"  Small / title    : llm-stack/{small_model}")
+        print(f"  Plan agent       : llm-stack/{plan_model}")
+        print(f"  Explore agent    : llm-stack/{explore_model}")
+        print(f"  General agent    : llm-stack/{coder_model}")
+        print(f"  Compaction agent : llm-stack/{compaction_model}")
         print(f"  Review agent     : llm-stack/{review_model} (read-only Tab agent)")
         primary_ctx = models[primary_model]["limit"]["context"]
         if primary_ctx < 16384:
@@ -448,8 +479,11 @@ def cmd_opencode_status(args):
                 print(f"opencode.json : PRESENT | provider.llm-stack = {base_url} [{url_match}] ({n_models} models)")
                 print(f"  model       : {oc_cfg.get('model', '(unset)')}")
                 print(f"  small_model : {oc_cfg.get('small_model', '(unset)')}")
-                plan_m = ((oc_cfg.get("agent") or {}).get("plan") or {}).get("model", "(unset)")
-                print(f"  agent.plan  : {plan_m}")
+                ag = oc_cfg.get("agent") or {}
+                for ag_id in ("plan", "explore", "general", "compaction", "summary"):
+                    ag_m = (ag.get(ag_id) or {}).get("model")
+                    if ag_m:
+                        print(f"  agent.{ag_id:10s}: {ag_m}")
                 perms = oc_cfg.get("permission") or oc_cfg.get("permissions")
                 print(
                     "  permissions : CONFIGURED"

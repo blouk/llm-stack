@@ -79,16 +79,29 @@ class TestHardwareAutoConfig(unittest.TestCase):
                 ],
             },
         }
-        roles, pools, _, _ = autoconfig.build_recommended_config(cfg, reports)
-        # auto-agent must only include 16k+ tool-capable nodes (local + nwi), NOT lou 8k
+        # 1. Zero-Swap mode (default): 1 resident warm model per machine + smart 'auto' meta-pool
+        roles_zs, pools_zs, b_upd, _ = autoconfig.build_recommended_config(cfg, reports, zero_swap=True)
+        self.assertEqual(len(roles_zs), 3)
+        self.assertEqual(roles_zs["chat-general"]["backend"], "local")
+        self.assertEqual(roles_zs["lou-coder"]["backend"], "lou")
+        self.assertEqual(roles_zs["nwi-deep"]["backend"], "nwi")
+        self.assertEqual(b_upd["local"]["max_concurrency"], 1)
+        self.assertTrue(b_upd["local"]["vram_constrained"])
+        self.assertFalse(b_upd["nwi"]["vram_constrained"])
+        self.assertEqual(pools_zs["auto"]["strategy"], "smart")
+        self.assertEqual(pools_zs["auto-agent"]["targets"], ["chat-general", "nwi-deep"])
+        self.assertEqual(pools_zs["auto-explore"]["targets"][0], "lou-coder")
+        self.assertEqual(pools_zs["auto-compaction"]["targets"][0], "nwi-deep")
+        self.assertFalse(any("deepseek-r1" in r["model"] for r in roles_zs.values()))
+
+        # 2. Multi-model mode (--multi-model): exposes all roles per node + smart pools
+        roles, pools, _, _ = autoconfig.build_recommended_config(cfg, reports, zero_swap=False)
+        self.assertEqual(pools["auto"]["strategy"], "smart")
         self.assertEqual(pools["auto-agent"]["strategy"], "failover")
         self.assertEqual(pools["auto-agent"]["targets"], ["chat-general", "nwi-agent"])
-        # auto-code must use fastest strategy with local first
         self.assertEqual(pools["auto-code"]["strategy"], "fastest")
         self.assertEqual(pools["auto-code"]["targets"][0], "code-fast")
-        # auto-architect must put 30B MoE and 14B ahead of 8B
         self.assertEqual(pools["auto-architect"]["targets"][:2], ["nwi-agent", "lou-agent"])
-        # deepseek-r1 must never be picked into agent/architect roles
         self.assertFalse(any("deepseek-r1" in r["model"] for r in roles.values()))
 
 

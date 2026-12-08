@@ -128,6 +128,10 @@ class TestModelsAndOpenCode(unittest.TestCase):
         self.assertEqual(args_mod.model_cmd, "sync-ctx")
         self.assertTrue(args_mod.dry_run)
         self.assertTrue(args_mod.update_config)
+        args_doc = parser.parse_args(["doctor"])
+        self.assertEqual(args_doc.cmd, "doctor")
+        args_pool = parser.parse_args(["pool", "add", "auto", "chat-general", "--strategy", "smart"])
+        self.assertEqual(args_pool.strategy, "smart")
 
 
 if __name__ == "__main__":

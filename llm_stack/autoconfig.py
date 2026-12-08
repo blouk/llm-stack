@@ -307,10 +307,34 @@ def _format_hw_desc(hw, binfo):
     return f"{prefix}{' + '.join(parts)}"
 
 
-def build_recommended_config(cfg, node_reports):
+def _role_caps_list(model_info):
+    caps = []
+    if model_info.get("has_tools"):
+        caps.append("tools")
+    if model_info.get("is_coder"):
+        caps.append("coder")
+    if model_info.get("is_reasoner"):
+        caps.append("reasoner")
+    return caps
+
+
+def _backend_tuning(hw):
+    """Recommend max_concurrency and vram_constrained flags from detected hardware."""
+    vram = hw.get("vram_gb", 0.0)
+    ram = hw.get("ram_gb", 0.0)
+    if vram >= 15.0:
+        return {"max_concurrency": 2, "vram_constrained": False}
+    if vram >= 3.0:
+        return {"max_concurrency": 1, "vram_constrained": True}
+    # CPU or iGPU unified-RAM node (e.g. 1 GB carve-out + 29 GB RAM)
+    return {"max_concurrency": 1, "vram_constrained": ram < 20.0}
+
+
+def build_recommended_config(cfg, node_reports, zero_swap=True):
     """
-    Build recommended roles and pools from probed node reports.
-    Returns (roles_dict, pools_dict, descriptions_dict, pull_tips_dict).
+    Build recommended roles, pools, backend tuning, and pull tips from probed node reports.
+    In zero_swap mode (default), pins 1 resident warm model per VRAM-constrained machine to avoid swap thrashing.
+    Returns (roles_dict, pools_dict, backend_updates_dict, pull_tips_dict).
     """
     backends = cfg.get("backends", {})
     sorted_nodes = sorted(
@@ -320,48 +344,141 @@ def build_recommended_config(cfg, node_reports):
     )
 
     roles = {}
-    descriptions = {}
+    backend_updates = {}
     pull_tips = {}
 
+    all_smart_roles = []       # (sort_key, role_name)
     agent_candidates = []      # (sort_key, role_name)
     code_candidates = []       # (sort_key, role_name)
     architect_candidates = []  # (sort_key, role_name)
+    explore_candidates = []    # (sort_key, role_name)  -- secondary fast nodes first
+    compaction_candidates = [] # (sort_key, role_name)  -- high-RAM 16k+ nodes first
     fast_candidates = []       # (sort_key, role_name)
+
+    primary_node = sorted_nodes[0][0] if sorted_nodes else None
 
     for rank_idx, (bname, rep) in enumerate(sorted_nodes):
         binfo = backends.get(bname, {})
         hw = rep["hw"]
         models = [m for m in rep["models"] if not m["is_uncensored"]]
         pull_tips[bname] = suggest_pulls_for_hardware(hw, models)
+
+        tuning = _backend_tuning(hw)
+        b_upd = dict(tuning)
         if not binfo.get("description"):
             desc = _format_hw_desc(hw, binfo)
             if desc:
-                descriptions[bname] = desc
+                b_upd["description"] = desc
+        backend_updates[bname] = b_upd
 
         if not models:
             continue
 
         is_local = binfo.get("type") == "local"
+        is_primary = bname == primary_node
+        vram = hw.get("vram_gb", 0.0)
+        ram = hw.get("ram_gb", 0.0)
         used_models = {}
 
-        def _add_role(rname, model_info, desc):
+        def _add_role(rname, model_info, tier, desc):
             opts = recommend_options(hw, model_info)
             roles[rname] = {
                 "backend": bname,
                 "model": model_info["name"],
                 "description": desc,
                 "options": opts,
+                "capabilities": _role_caps_list(model_info),
+                "params_b": round(float(model_info["params_b"]), 1),
+                "tier": tier,
             }
-            used_models[model_info["name"]] = (rname, opts)
+            used_models[model_info["name"]] = (rname, opts, tier)
+            all_smart_roles.append(((-rank_idx, opts["num_ctx"], model_info["params_b"]), rname))
             return rname, opts
 
-        # 1. Agent role (tool-capable >= 7B, non-reasoner, prefers qwen3 / glm-4)
         agent_pool = [m for m in models if m["has_tools"] and m["params_b"] >= 7.0 and not m["is_reasoner"]]
+        coder_pool = [m for m in models if m["is_coder"] and 5.0 <= m["params_b"] <= 11.0]
+        arch_pool = [m for m in models if m["params_b"] >= 13.0 and not m["is_reasoner"]]
+        fast_pool = [m for m in models if m["params_b"] <= 4.5]
+
+        if zero_swap:
+            # Zero-Swap specialization: pin 1 resident warm model per machine based on hardware class
+            is_deep_node = (not is_primary) and bool(arch_pool) and (ram >= 24.0 or vram >= 14.0)
+            if is_primary and agent_pool:
+                chosen = max(
+                    agent_pool,
+                    key=lambda m: (
+                        not m["is_coder"],
+                        "qwen3" in m["name"].lower() or "glm" in m["name"].lower(),
+                        recommend_options(hw, m)["num_ctx"],
+                        m["params_b"],
+                    ),
+                )
+                rname = "chat-general" if is_local else f"{bname}-agent"
+                rname, opts = _add_role(
+                    rname,
+                    chosen,
+                    "agent",
+                    f"Zero-swap resident primary agent ({chosen['params_b']:.0f}B, ctx={opts_ctx_label(hw, chosen)}) on {bname}",
+                )
+                agent_candidates.append(((opts["num_ctx"] >= 16384, -rank_idx, chosen["params_b"]), rname))
+                code_candidates.append(((-rank_idx, chosen["params_b"]), rname))
+                explore_candidates.append(((0, -rank_idx, chosen["params_b"]), rname))
+                compaction_candidates.append(((opts["num_ctx"] >= 16384, 0, chosen["params_b"]), rname))
+                fast_candidates.append(((0, -rank_idx, chosen["params_b"]), rname))
+            elif is_deep_node:
+                chosen = max(arch_pool, key=lambda m: (m["params_b"], m["has_tools"], m["is_coder"]))
+                rname = f"{bname}-deep"
+                rname, opts = _add_role(
+                    rname,
+                    chosen,
+                    "deep",
+                    f"Zero-swap resident deep/compaction model ({chosen['params_b']:.0f}B) on {bname}",
+                )
+                architect_candidates.append(((chosen["params_b"], opts["num_ctx"], -rank_idx), rname))
+                compaction_candidates.append(((opts["num_ctx"] >= 16384, 2, chosen["params_b"]), rname))
+                if chosen["has_tools"]:
+                    agent_candidates.append(((opts["num_ctx"] >= 16384, -rank_idx, chosen["params_b"]), rname))
+                code_candidates.append(((-rank_idx - 2, chosen["params_b"]), rname))
+            elif coder_pool:
+                chosen = max(coder_pool, key=lambda m: (m["has_tools"], m["params_b"], recommend_options(hw, m)["num_ctx"]))
+                rname = "code-fast" if is_local else f"{bname}-coder"
+                rname, opts = _add_role(
+                    rname,
+                    chosen,
+                    "coder",
+                    f"Zero-swap resident parallel coder/explore worker ({chosen['params_b']:.0f}B) on {bname}",
+                )
+                code_candidates.append(((-rank_idx, chosen["params_b"]), rname))
+                # Secondary fast GPU gets top priority for explore & fast tasks so primary GPU stays warm for build
+                explore_candidates.append(((2 if not is_primary else 1, -rank_idx, chosen["params_b"]), rname))
+                fast_candidates.append(((1 if not is_primary else 0, -rank_idx, chosen["params_b"]), rname))
+                if chosen["has_tools"]:
+                    agent_candidates.append(((opts["num_ctx"] >= 16384, -rank_idx, chosen["params_b"]), rname))
+            elif fast_pool:
+                chosen = max(fast_pool, key=lambda m: (m["has_tools"], m["params_b"]))
+                rname = f"{bname}-fast"
+                rname, opts = _add_role(
+                    rname,
+                    chosen,
+                    "fast",
+                    f"Zero-swap resident fast worker ({chosen['params_b']:.0f}B) on {bname}",
+                )
+                fast_candidates.append(((2, -rank_idx, chosen["params_b"]), rname))
+                explore_candidates.append(((1, -rank_idx, chosen["params_b"]), rname))
+            else:
+                chosen = max(models, key=lambda m: (m["has_tools"], not m["is_reasoner"], m["params_b"]))
+                rname = f"{bname}-main"
+                rname, opts = _add_role(rname, chosen, "agent", f"Resident model ({chosen['params_b']:.0f}B) on {bname}")
+                agent_candidates.append(((opts["num_ctx"] >= 16384, -rank_idx, chosen["params_b"]), rname))
+                code_candidates.append(((-rank_idx, chosen["params_b"]), rname))
+            continue
+
+        # Multi-model mode (--multi-model): expose distinct roles per machine and let router SwapPenalty arbitrate
         if agent_pool:
             best_agent = max(
                 agent_pool,
                 key=lambda m: (
-                    not m["is_coder"],  # prefer general tool-calling models (qwen3, glm-4) over coder-only
+                    not m["is_coder"],
                     "qwen3" in m["name"].lower() or "glm" in m["name"].lower(),
                     recommend_options(hw, m)["num_ctx"],
                     m["params_b"],
@@ -371,48 +488,51 @@ def build_recommended_config(cfg, node_reports):
             rname, opts = _add_role(
                 rname,
                 best_agent,
+                "agent",
                 f"Tool-calling agent ({best_agent['params_b']:.0f}B, ctx={opts_ctx_label(hw, best_agent)}) on {bname}",
             )
             agent_candidates.append(((opts["num_ctx"] >= 16384, -rank_idx, best_agent["params_b"]), rname))
+            compaction_candidates.append(((opts["num_ctx"] >= 16384, 1 if not is_primary else 0, best_agent["params_b"]), rname))
 
-        # 2. Coder role (prefers 7B-10B VRAM-resident coder model)
-        coder_pool = [m for m in models if m["is_coder"] and 5.0 <= m["params_b"] <= 11.0]
         if coder_pool:
             best_coder = max(coder_pool, key=lambda m: (m["params_b"], recommend_options(hw, m)["num_ctx"]))
             rname = "code-fast" if is_local else f"{bname}-coder"
             rname, opts = _add_role(
                 rname,
                 best_coder,
+                "coder",
                 f"Fast coding worker ({best_coder['params_b']:.0f}B) on {bname}",
             )
             code_candidates.append(((-rank_idx, best_coder["params_b"]), rname))
+            explore_candidates.append(((2 if not is_primary else 0, -rank_idx, best_coder["params_b"]), rname))
 
-        # 3. Architect / deep role (>= 13B or 30B MoE, non-reasoner)
-        arch_pool = [m for m in models if m["params_b"] >= 13.0 and not m["is_reasoner"]]
         if arch_pool:
             best_arch = max(arch_pool, key=lambda m: (m["params_b"], m["is_coder"], m["has_tools"]))
             if best_arch["name"] in used_models:
-                rname, opts = used_models[best_arch["name"]]
+                rname, opts, _ = used_models[best_arch["name"]]
+                roles[rname]["tier"] = "deep"
             else:
                 rname = "architect-14b" if best_arch["params_b"] < 20.0 and "architect-14b" not in roles else f"{bname}-deep"
                 rname, opts = _add_role(
                     rname,
                     best_arch,
+                    "deep",
                     f"Deep planning & code review ({best_arch['params_b']:.0f}B) on {bname}",
                 )
             architect_candidates.append(((best_arch["params_b"], opts["num_ctx"], -rank_idx), rname))
+            compaction_candidates.append(((opts["num_ctx"] >= 16384, 2, best_arch["params_b"]), rname))
 
-        # 4. Fast / lightweight role (<= 4.5B for titles & tiny tasks)
-        fast_pool = [m for m in models if m["params_b"] <= 4.5]
         if fast_pool:
             best_fast = max(fast_pool, key=lambda m: (m["has_tools"], m["params_b"]))
             rname = f"{bname}-fast"
             rname, _ = _add_role(
                 rname,
                 best_fast,
+                "fast",
                 f"Fast lightweight model ({best_fast['params_b']:.0f}B) on {bname}",
             )
-            fast_candidates.append(((-rank_idx, best_fast["has_tools"], best_fast["params_b"]), rname))
+            fast_candidates.append(((2 if not is_primary else 0, -rank_idx, best_fast["params_b"]), rname))
+            explore_candidates.append(((1 if not is_primary else 0, -rank_idx, best_fast["params_b"]), rname))
 
     def _ordered_unique(items):
         out = []
@@ -428,7 +548,11 @@ def build_recommended_config(cfg, node_reports):
     agent_targets = _ordered_unique(agent_16k if agent_16k else agent_candidates)
     code_targets = _ordered_unique(code_candidates)
     arch_targets = _ordered_unique(architect_candidates)
+    explore_targets = _ordered_unique(explore_candidates)
+    compaction_16k = [item for item in compaction_candidates if item[0][0]]
+    compaction_targets = _ordered_unique(compaction_16k if compaction_16k else compaction_candidates)
     fast_targets = _ordered_unique(fast_candidates)
+    smart_targets = _ordered_unique(all_smart_roles)
 
     # Ensure sensible fallbacks across pools
     if not agent_targets and code_targets:
@@ -438,11 +562,22 @@ def build_recommended_config(cfg, node_reports):
     for fallback in agent_targets:
         if fallback not in arch_targets:
             arch_targets.append(fallback)
+        if fallback not in compaction_targets:
+            compaction_targets.append(fallback)
+    for fallback in code_targets:
+        if fallback not in explore_targets:
+            explore_targets.append(fallback)
     for fallback in agent_targets[:1]:
         if fallback not in fast_targets:
             fast_targets.append(fallback)
 
     pools = {}
+    if smart_targets:
+        pools["auto"] = {
+            "strategy": "smart",
+            "targets": smart_targets,
+            "description": "Smart cache-aware meta-router (KV affinity, VRAM warm, ctx/tools filter & intent fit)",
+        }
     if agent_targets:
         pools["auto-agent"] = {
             "strategy": "failover",
@@ -461,14 +596,26 @@ def build_recommended_config(cfg, node_reports):
             "targets": arch_targets,
             "description": "Auto-configured deep planning & review pool (largest model with failover)",
         }
+    if explore_targets:
+        pools["auto-explore"] = {
+            "strategy": "fastest",
+            "targets": explore_targets,
+            "description": "Offloaded parallel search/explore pool (prefers secondary GPU to protect primary VRAM)",
+        }
+    if compaction_targets:
+        pools["auto-compaction"] = {
+            "strategy": "failover",
+            "targets": compaction_targets,
+            "description": "Long-context compaction pool (prefers high-RAM 16k+ node to keep primary KV cache hot)",
+        }
     if fast_targets:
         pools["auto-fast"] = {
             "strategy": "least-busy",
             "targets": fast_targets,
-            "description": "Auto-configured lightweight pool for titles and quick tasks",
+            "description": "Auto-configured lightweight pool for titles, summaries, and quick tasks",
         }
 
-    return roles, pools, descriptions, pull_tips
+    return roles, pools, backend_updates, pull_tips
 
 
 def opts_ctx_label(hw, model_info):
@@ -502,20 +649,26 @@ def probe_cluster(cfg, bench=False):
 def cmd_auto(args):
     """Probe hardware + installed models and recommend or apply optimal roles and pools."""
     cfg = load_config()
-    print("=== HARDWARE & MODEL AUTO-DISCOVERY ===")
+    zero_swap = not getattr(args, "multi_model", False)
+    mode_lbl = "ZERO-SWAP (1 resident model/GPU)" if zero_swap else "MULTI-MODEL (router SwapPenalty)"
+    print(f"=== HARDWARE & MODEL AUTO-DISCOVERY [{mode_lbl}] ===")
     reports = probe_cluster(cfg, bench=getattr(args, "bench", False))
     if not reports:
         print("Error: no online backends found. Start your stack with 'llm-stack start'.")
         return False
 
-    roles, pools, descriptions, pull_tips = build_recommended_config(cfg, reports)
+    roles, pools, backend_updates, pull_tips = build_recommended_config(cfg, reports, zero_swap=zero_swap)
 
     for bname, rep in reports.items():
         hw = rep["hw"]
         gpu_s = hw["gpu"] or "CPU only"
         vram_s = f"{hw['vram_gb']:.1f} GB VRAM" if hw["vram_gb"] else "no dedicated VRAM"
         ram_s = f"{hw['ram_gb']:.1f} GB RAM" if hw["ram_gb"] else "RAM unknown"
-        print(f"\n--- {bname} ({gpu_s} | {vram_s} | {ram_s}) ---")
+        b_upd = backend_updates.get(bname, {})
+        print(
+            f"\n--- {bname} ({gpu_s} | {vram_s} | {ram_s} | "
+            f"max_conc={b_upd.get('max_concurrency', 1)}) ---"
+        )
         if not rep["models"]:
             print("  No models installed.")
         for m in rep["models"]:
@@ -539,7 +692,8 @@ def cmd_auto(args):
     print("\n--- Recommended roles ---")
     for rname, rinfo in roles.items():
         opts = rinfo.get("options", {})
-        print(f"  {rname:18s} -> {rinfo['backend']:10s} : {rinfo['model']:30s} opts={opts}")
+        tier = rinfo.get("tier", "-")
+        print(f"  {rname:18s} [{tier:5s}] -> {rinfo['backend']:10s} : {rinfo['model']:26s} opts={opts}")
 
     print("\n--- Recommended pools ---")
     for pname, pinfo in pools.items():
@@ -557,9 +711,12 @@ def cmd_auto(args):
         cfg.setdefault("roles", {}).update(roles)
         cfg.setdefault("pools", {}).update(pools)
 
-    for bname, desc in descriptions.items():
-        if bname in cfg.get("backends", {}) and not cfg["backends"][bname].get("description"):
-            cfg["backends"][bname]["description"] = desc
+    for bname, b_upd in backend_updates.items():
+        if bname in cfg.get("backends", {}):
+            for k, v in b_upd.items():
+                if k == "description" and cfg["backends"][bname].get("description"):
+                    continue
+                cfg["backends"][bname][k] = v
 
     save_config(cfg)
     print(f"\n[saved] Updated {CONFIG_PATH} with {len(roles)} role(s) and {len(pools)} pool(s).")
@@ -578,6 +735,7 @@ def cmd_sync(args):
             apply=not dry_run,
             replace=getattr(args, "replace", False),
             bench=getattr(args, "bench", False),
+            multi_model=getattr(args, "multi_model", False),
         )
         ok = cmd_auto(auto_args)
         if not ok:

@@ -111,8 +111,33 @@ def cmd_test(target_roles):
 def cmd_warmup(roles):
     cfg = load_config()
     rurl = router_url(cfg)
+    if not http_is_up(f"{rurl}/health") and not ensure_router_running(cfg):
+        print("Error: could not start llm-stack router.")
+        sys.exit(1)
+
     if not roles:
-        roles = [r for r in ("code-fast", "lou-7b") if r in cfg.get("roles", {})]
+        # Zero-swap warmup: pick at most 1 resident role per enabled backend (preferring meta-pool 'auto' targets)
+        backends = cfg.get("backends", {})
+        all_roles = cfg.get("roles", {})
+        ordered_candidates = []
+        auto_pool = (cfg.get("pools") or {}).get("auto") or {}
+        for t in auto_pool.get("targets", []):
+            if t in all_roles:
+                ordered_candidates.append(t)
+        for rname in all_roles:
+            if rname not in ordered_candidates:
+                ordered_candidates.append(rname)
+
+        picked = []
+        seen_backends = set()
+        for rname in ordered_candidates:
+            bname = all_roles[rname].get("backend")
+            binfo = backends.get(bname)
+            if bname and bname not in seen_backends and binfo and is_enabled(binfo):
+                picked.append(rname)
+                seen_backends.add(bname)
+        roles = picked
+
     for role in roles:
         print(f"Preloading '{role}'...", flush=True)
         try:
@@ -121,7 +146,7 @@ def cmd_warmup(roles):
                 {"model": role, "prompt": "", "stream": False},
                 timeout=180.0,
             )
-            print(f"  OK -> {backend}:{model} loaded in memory.")
+            print(f"  OK -> {backend}:{model} warm in memory.")
         except Exception as exc:
             print(f"  ERROR on {role}: {exc}")
 

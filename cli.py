@@ -31,19 +31,22 @@ def build_parser():
     sub.add_parser("stop", help="Stop router, all managed SSH tunnels, and local Ollama")
     sub.add_parser("restart", help="Restart the full stack")
     sub.add_parser("status", help="Show node status, GPU/VRAM usage, and roles")
-    p_stats = sub.add_parser("stats", help="Show router runtime metrics, backend latencies, and recent routed requests")
+    p_stats = sub.add_parser("stats", help="Show router runtime metrics, warm VRAM models, and recent routed requests")
     p_stats.add_argument("-n", "--limit", type=int, default=15, help="Max recent requests to display (default: 15)")
     p_stats.add_argument("--json", action="store_true", help="Output raw JSON from /stats")
+    sub.add_parser("doctor", help="Audit Ollama engine optimizations (Flash Attention, KV q8_0, num_ctx) and smart pools")
     sub.add_parser("logs", help="Show recent log entries")
 
-    p_auto = sub.add_parser("auto", help="Probe node hardware/models and recommend or apply optimal roles & pools")
-    p_auto.add_argument("--apply", action="store_true", help="Write recommended roles and pools to config.json")
+    p_auto = sub.add_parser("auto", help="Probe node hardware/models and recommend or apply Zero-Swap roles & smart pools")
+    p_auto.add_argument("--apply", action="store_true", help="Write recommended roles, backend tuning, and pools to config.json")
     p_auto.add_argument("--replace", action="store_true", help="Replace existing roles/pools instead of merging")
+    p_auto.add_argument("--multi-model", action="store_true", help="Expose multiple roles per GPU instead of Zero-Swap pinning")
     p_auto.add_argument("--bench", action="store_true", help="Run a quick 12-token speed probe per node to rank pools")
 
     p_sync = sub.add_parser("sync", help="One-command sync: optional --auto -> bake num_ctx -> sync & reload OpenCode")
     p_sync.add_argument("--auto", action="store_true", help="Also run hardware/model auto-configuration before syncing")
     p_sync.add_argument("--replace", action="store_true", help="With --auto, replace existing roles/pools instead of merging")
+    p_sync.add_argument("--multi-model", action="store_true", help="With --auto, expose multiple roles per GPU instead of Zero-Swap")
     p_sync.add_argument("--bench", action="store_true", help="With --auto, run a quick speed probe per node")
     p_sync.add_argument("--no-ctx", action="store_true", help="Skip baking num_ctx Ollama model variants")
     p_sync.add_argument("--no-opencode", action="store_true", help="Skip syncing OpenCode configuration")
@@ -183,7 +186,7 @@ def build_parser():
         "--strategy",
         choices=VALID_POOL_STRATEGIES,
         default="least-busy",
-        help="Routing strategy: least-busy (default), round-robin, failover, or fastest",
+        help="Routing strategy: least-busy (default), round-robin, failover, fastest, or smart",
     )
     p_padd.add_argument("--desc", default="", help="Pool description")
 
@@ -265,6 +268,8 @@ def main():
         cmd_status()
     elif args.cmd == "stats":
         cmd_stats(args)
+    elif args.cmd == "doctor":
+        cmd_doctor()
     elif args.cmd == "auto":
         cmd_auto(args)
     elif args.cmd == "sync":

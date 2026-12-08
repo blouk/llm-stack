@@ -676,6 +676,138 @@ def cmd_model_sync_ctx(args):
         print("\nTip: Re-run with --update-config to point roles in config.json to the baked variants.")
 
 
+def _probe_ollama_env(binfo):
+    """Best-effort inspection of Ollama engine env flags on local or SSH nodes."""
+    btype = binfo.get("type", "http")
+    probe_sh = (
+        'pid=$(pgrep -x ollama 2>/dev/null | head -n1); '
+        'if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then '
+        '  tr "\\0" "\\n" < "/proc/$pid/environ" | grep -E "^OLLAMA_"; '
+        'elif command -v systemctl >/dev/null 2>&1; then '
+        '  systemctl show ollama -p Environment 2>/dev/null; '
+        'fi'
+    )
+    if btype == "local":
+        cmd = ["sh", "-c", probe_sh]
+    elif btype == "ssh" and binfo.get("ssh_host"):
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
+        if binfo.get("ssh_port"):
+            cmd += ["-p", str(binfo["ssh_port"])]
+        cmd += [binfo["ssh_host"], probe_sh]
+    else:
+        return None
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        if proc.returncode != 0:
+            return {}
+        env_map = {}
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("Environment="):
+                for tok in line[len("Environment="):].split():
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        if k.startswith("OLLAMA_"):
+                            env_map[k] = v.strip('"')
+            elif "=" in line:
+                k, v = line.split("=", 1)
+                if k.startswith("OLLAMA_"):
+                    env_map[k] = v.strip()
+        return env_map
+    except Exception:
+        return None
+
+
+def cmd_doctor():
+    """Audit Ollama engine settings (Flash Attention, q8_0 KV cache, keep-alive), baked num_ctx, and router/OpenCode health."""
+    cfg = load_config()
+    rurl = router_url(cfg)
+    print("=== LLM-STACK CLUSTER DOCTOR ===\n")
+
+    # 1. Router health
+    stats = http_get_json(f"{rurl}/stats", timeout=2.5)
+    if stats:
+        print(f"[OK]   Router {rurl} is UP (uptime {int(stats.get('uptime_s', 0))}s, affinity sessions: {stats.get('affinity_sessions', 0)})")
+    elif http_is_up(f"{rurl}/health"):
+        print(f"[WARN] Router {rurl} is UP on an older build without /stats — run 'llm-stack restart'")
+    else:
+        print(f"[WARN] Router {rurl} is DOWN — run 'llm-stack start'")
+
+    # 2. Per-node Ollama engine flags
+    print("\n--- Node Engine Audit (Flash Attention, KV Cache q8_0, Keep-Alive) ---")
+    needs_systemd_tip = []
+    for bname, binfo in cfg.get("backends", {}).items():
+        if not is_enabled(binfo):
+            print(f"  [skip] {bname:12s} disabled")
+            continue
+        online = http_is_up(f"{binfo['url']}/api/version")
+        if not online:
+            print(f"  [ERR]  {bname:12s} offline ({binfo['url']})")
+            continue
+        env_map = _probe_ollama_env(binfo)
+        if env_map is None:
+            print(f"  [INFO] {bname:12s} online (env inspection unavailable for {binfo.get('type')})")
+            continue
+        fa = env_map.get("OLLAMA_FLASH_ATTENTION", "(unset)")
+        kv = env_map.get("OLLAMA_KV_CACHE_TYPE", "(unset)")
+        ka = env_map.get("OLLAMA_KEEP_ALIVE", "(unset)")
+        ml = env_map.get("OLLAMA_MAX_LOADED_MODELS", "(unset)")
+        issues = []
+        if fa not in ("1", "true", "TRUE"):
+            issues.append("OLLAMA_FLASH_ATTENTION=1")
+        if kv not in ("q8_0", "q4_0"):
+            issues.append("OLLAMA_KV_CACHE_TYPE=q8_0")
+        if ka == "(unset)":
+            issues.append("OLLAMA_KEEP_ALIVE=30m")
+        status_tag = "[OK]  " if not issues else "[WARN]"
+        print(
+            f"  {status_tag} {bname:12s} FA={fa} | KV={kv} | KEEP_ALIVE={ka} | MAX_MODELS={ml}"
+        )
+        if issues:
+            print(f"         Missing optimizations: {', '.join(issues)}")
+            if binfo.get("type") == "ssh":
+                needs_systemd_tip.append((bname, binfo.get("ssh_host", bname)))
+
+    if needs_systemd_tip:
+        print("\n  Tip (systemd drop-in for remote Ollama nodes):")
+        print("    sudo mkdir -p /etc/systemd/system/ollama.service.d")
+        print("    printf '[Service]\\nEnvironment=\"OLLAMA_FLASH_ATTENTION=1\"\\nEnvironment=\"OLLAMA_KV_CACHE_TYPE=q8_0\"\\nEnvironment=\"OLLAMA_KEEP_ALIVE=30m\"\\nEnvironment=\"OLLAMA_MAX_LOADED_MODELS=1\"\\n' | sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf")
+        print("    sudo systemctl daemon-reload && sudo systemctl restart ollama")
+
+    # 3. Baked num_ctx check for /v1 safety
+    print("\n--- Role Baked num_ctx Audit (/v1 OpenCode Safety) ---")
+    unbaked = 0
+    for rname, rinfo in cfg.get("roles", {}).items():
+        bname = rinfo["backend"]
+        binfo = cfg.get("backends", {}).get(bname)
+        if not binfo or not is_enabled(binfo):
+            continue
+        target_ctx = (rinfo.get("options") or {}).get("num_ctx")
+        if not target_ctx:
+            continue
+        try:
+            show, _, _ = http_post_json(f"{binfo['url'].rstrip('/')}/api/show", {"name": rinfo["model"]}, timeout=3.0)
+            baked = _parse_baked_num_ctx(show)
+        except Exception:
+            print(f"  [skip] {rname:16s} ({bname} unreachable)")
+            continue
+        if baked == int(target_ctx):
+            print(f"  [OK]   {rname:16s} {bname}:{rinfo['model']} (baked num_ctx={baked})")
+        else:
+            unbaked += 1
+            print(f"  [WARN] {rname:16s} {bname}:{rinfo['model']} (baked={baked or 'default'}, expected={target_ctx})")
+    if unbaked:
+        print(f"  Tip: run 'llm-stack model sync-ctx --update-config' to bake {unbaked} role(s).")
+
+    # 4. Smart pool check
+    pools = cfg.get("pools", {})
+    print("\n--- Smart Stacking Pools ---")
+    if "auto" in pools and pools["auto"].get("strategy") == "smart":
+        print(f"  [OK]   Meta-pool 'auto' [smart] -> {', '.join(pools['auto'].get('targets', []))}")
+    else:
+        print("  [WARN] Meta-pool 'auto' [smart] not configured — run 'llm-stack sync --auto' to enable Zero-Swap smart routing.")
+
+
 def cmd_stats(args):
     cfg = load_config()
     rurl = router_url(cfg)
@@ -691,11 +823,12 @@ def cmd_stats(args):
     uptime_s = int(data.get("uptime_s", 0))
     hrs, rem = divmod(uptime_s, 3600)
     mins, secs = divmod(rem, 60)
-    print(f"=== LLM STACK ROUTER STATS (uptime {hrs:02d}:{mins:02d}:{secs:02d}) ===")
+    aff_n = data.get("affinity_sessions", 0)
+    print(f"=== LLM STACK ROUTER STATS (uptime {hrs:02d}:{mins:02d}:{secs:02d} | KV sessions: {aff_n}) ===")
     print(f"Router API : {rurl}\n")
 
     print("--- Backends ---")
-    print(f"  {'NODE':14s} {'STATE':8s} {'INFL':>4s} {'REQS':>6s} {'ERRS':>5s} {'EMA_TTFT':>9s} {'EMA_LAT':>9s}  LAST MODEL")
+    print(f"  {'NODE':12s} {'STATE':8s} {'SLOT':>5s} {'REQS':>5s} {'ERRS':>4s} {'TTFT':>7s} {'LAT':>7s}  WARM VRAM")
     for bname, info in (data.get("backends") or {}).items():
         state = "ON" if info.get("enabled", True) else "OFF"
         cd = info.get("cooldown_remaining") or 0
@@ -703,10 +836,12 @@ def cmd_stats(args):
             state = f"CD({cd}s)"
         ttft = f"{info['ema_ttft_s']:.2f}s" if info.get("ema_ttft_s") is not None else "-"
         lat = f"{info['ema_latency_s']:.2f}s" if info.get("ema_latency_s") is not None else "-"
-        last_m = info.get("last_model") or "-"
+        slot = f"{info.get('in_flight', 0)}/{info.get('max_concurrency', 1)}"
+        warm_list = info.get("loaded_models") or []
+        warm_s = ", ".join(warm_list) if warm_list else (info.get("last_model") or "-")
         print(
-            f"  {bname:14s} {state:8s} {info.get('in_flight', 0):4d} "
-            f"{info.get('requests', 0):6d} {info.get('errors', 0):5d} {ttft:>9s} {lat:>9s}  {last_m}"
+            f"  {bname:12s} {state:8s} {slot:>5s} "
+            f"{info.get('requests', 0):5d} {info.get('errors', 0):4d} {ttft:>7s} {lat:>7s}  {warm_s}"
         )
 
     recent = data.get("recent") or []
@@ -717,10 +852,11 @@ def cmd_stats(args):
             pool_s = f" [{rec['pool']}]" if rec.get("pool") else ""
             ttft_s = f"ttft={rec['ttft_s']:.2f}s " if rec.get("ttft_s") is not None else ""
             lat_s = f"{rec['latency_s']:.2f}s" if rec.get("latency_s") is not None else "-"
+            reason_s = f" ({rec['reason']})" if rec.get("reason") else ""
             print(
                 f"  [{rec.get('ts', '-')}] {rec.get('path', '-'):20s} "
                 f"{rec.get('requested', '-')}{pool_s} -> {rec.get('backend', '-')}:{rec.get('model', '-')} "
-                f"HTTP {rec.get('status', '-')} ({ttft_s}total={lat_s})"
+                f"HTTP {rec.get('status', '-')} [{ttft_s}total={lat_s}]{reason_s}"
             )
     else:
         print("\n--- Recent requests: none yet ---")
@@ -734,7 +870,8 @@ def cmd_logs():
     for fpath in files:
         print(f"=== {os.path.basename(fpath)} ===")
         try:
-            lines = open(fpath, "r", encoding="utf-8", errors="replace").readlines()
+            with open(fpath, "r", encoding="utf-8", errors="replace") as lf:
+                lines = lf.readlines()
             for line in lines[-20:]:
                 sys.stdout.write(line)
         except Exception as exc:

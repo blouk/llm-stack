@@ -100,20 +100,20 @@ No concrete bugs were found.
 
 ---
 
-### Connect OpenCode (with real `num_ctx`, Tab `Review` agent & `/review`)
+### Connect OpenCode (Zero-Swap 7-Agent Routing, `llm-stack/auto`, Tab `Review` & `/review`)
 
-Ollama ignores `options.num_ctx` on its OpenAI `/v1/chat/completions` endpoint. One command bakes your `num_ctx` variants (zero duplicate weights on disk), updates `opencode.json`, installs agents & slash commands, and hot-reloads OpenCode:
+Ollama ignores `options.num_ctx` on its OpenAI `/v1/chat/completions` endpoint. One command probes your GPUs, applies **Zero-Swap** model pinning (1 resident warm model per constrained GPU), bakes `num_ctx`, wires all 7 native OpenCode v2 agents, and hot-reloads OpenCode:
 
 ```bash
-llm-stack sync
+llm-stack sync --auto
+llm-stack doctor    # audit Flash Attention, q8_0 KV cache, baked num_ctx & smart pools
 ```
 
 What gets configured in `~/.config/opencode/`:
-- **Safe permissions**: `edit: ask`, `bash: ask` (read-only `git` & `llm-stack` allowed), **`git push*: deny`**.
-- **Tab-switchable `review` primary agent**: 100% read-only (`edit: deny`, `bash: deny`) on your 16k+ pool.
-- **Slash commands**: `/review [target]` (runs multi-GPU chunked `llm-stack review`) and `/stack` (live GPU status & stats).
-- **Subagents**: `@llm-reviewer`, `@llm-architect` (read-only), and `@llm-coder`.
-- **Automatic Hybrid mode**: if `opencode.json` already uses a cloud primary model (Claude/Gemini/GPT), `llm-stack opencode sync` preserves it automatically and only offloads `small_model` (titles), subagents, and `/review` to your local GPUs (pass `--local-primary` to force 100% local).
+- **Smart meta-router (`llm-stack/auto`)**: scores every request in `< 1 ms` using **KV-cache prefix affinity** (2 s sticky wait before spillover), **live `/api/ps` warm VRAM tracking** (with swap penalty), **hard `num_ctx` & `tools` filtering**, and **intent fit**.
+- **7 specialized OpenCode v2 agents**: `build` (`auto`), `plan` (`auto-architect`, read-only), `review` (Tab-switchable primary agent, read-only), `explore` (`auto-explore` on secondary GPU), `general` (`auto-code`), `compaction` (`auto-compaction` on high-RAM 16k+ node), and `summary` / `title` (`auto-fast`).
+- **Safe permissions & slash commands**: `edit: ask`, `bash: ask`, **`git push*: deny`**, plus `/review [target]` and `/stack`.
+- **Automatic Hybrid mode**: if `opencode.json` already uses a cloud primary model (Claude/Gemini/GPT), `llm-stack opencode sync` preserves it automatically and offloads `title`, `summary`, `explore`, `compaction`, `@llm-*` subagents, and `/review` to your local GPUs (pass `--local-primary` to force 100% local).
 
 ---
 
@@ -162,11 +162,11 @@ The router also runs a background SSH watchdog (configurable via `LLM_STACK_WATC
 
 | Group | Commands |
 | --- | --- |
-| **Lifecycle** | `start`, `stop`, `restart`, `status`, `stats [-n N] [--json]`, `logs`, `warmup`, `test` |
-| **Auto & Sync** | `auto [--apply] [--bench]`, `sync [--auto] [--dry-run]` |
+| **Lifecycle** | `start`, `stop`, `restart`, `status`, `stats [-n N] [--json]`, `doctor`, `logs`, `warmup`, `test` |
+| **Auto & Sync** | `auto [--apply] [--replace] [--multi-model] [--bench]`, `sync [--auto] [--dry-run]` |
 | **Nodes** | `node list`, `node add <name> (--ssh <host> \| --url <http>) [--auto]`, `node enable\|disable\|remove <name>` |
 | **Roles** | `role list`, `role add <role> <node> <model> [--ctx N]`, `role remove <role>` |
-| **Pools** | `pool list`, `pool add <pool> <targets...> [--strategy least-busy\|fastest\|failover\|round-robin]`, `pool remove <pool>` |
+| **Pools** | `pool list`, `pool add <pool> <targets...> [--strategy smart\|least-busy\|fastest\|failover\|round-robin]`, `pool remove <pool>` |
 | **Models** | `model list`, `model sync-ctx [--role R] [--dry-run] [--update-config]` |
 | **OpenCode** | `opencode init\|sync [--hybrid\|--local-primary\|--reset-permissions] [--dry-run]`, `opencode status`, `opencode wrapper` |
 | **Workflows** | `ask [role\|pool] <prompt>` (or stdin), `review [file\|dir\|branch\|commit] [--fast\|--deep\|--synth-role R]`, `fix [paths\|report]`, `delegate <task>` |
