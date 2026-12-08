@@ -39,7 +39,7 @@ OLLAMA_BIN = (
 )
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover")
+VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover", "fastest")
 
 
 def ensure_dirs():
@@ -265,19 +265,25 @@ def start_backend(name, binfo):
         remote_port = int(binfo.get("remote_port", 11434))
         ssh_port = binfo.get("ssh_port")
 
-        cmd = [
-            "ssh",
-            "-NT",
+        autossh_bin = shutil.which("autossh")
+        env = os.environ.copy()
+        if autossh_bin:
+            env["AUTOSSH_GATETIME"] = "0"
+            cmd = [autossh_bin, "-M", "0", "-NT"]
+        else:
+            cmd = ["ssh", "-NT"]
+        cmd += [
             "-o", "BatchMode=yes",
             "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ServerAliveCountMax=3",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=2",
         ]
         if ssh_port:
             cmd += ["-p", str(ssh_port)]
         cmd += ["-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}", ssh_host]
 
-        print(f"[{name}] Opening SSH tunnel (127.0.0.1:{local_port} -> {ssh_host}:{remote_port})...")
+        tool_lbl = "autossh" if autossh_bin else "SSH"
+        print(f"[{name}] Opening {tool_lbl} tunnel (127.0.0.1:{local_port} -> {ssh_host}:{remote_port})...")
         log_path = os.path.join(LOG_DIR, f"tunnel-{name}.log")
         with open(log_path, "ab") as lf:
             proc = subprocess.Popen(
@@ -285,6 +291,7 @@ def start_backend(name, binfo):
                 stdin=subprocess.DEVNULL,
                 stdout=lf,
                 stderr=subprocess.STDOUT,
+                env=env,
                 start_new_session=True,
             )
         with open(os.path.join(RUN_DIR, f"tunnel-{name}.pid"), "w", encoding="utf-8") as pf:
@@ -2976,6 +2983,56 @@ def cmd_fix(args):
         print(f"\n[patch] Saved unified diff to {args.patch} (apply with: git apply {args.patch})")
 
 
+def cmd_stats(args):
+    cfg = load_config()
+    rurl = router_url(cfg)
+    data = http_get_json(f"{rurl}/stats", timeout=3.0)
+    if not data:
+        print(f"Error: router stats unavailable at {rurl}/stats (is the latest router running? Try 'llm-stack restart').")
+        sys.exit(1)
+
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+
+    uptime_s = int(data.get("uptime_s", 0))
+    hrs, rem = divmod(uptime_s, 3600)
+    mins, secs = divmod(rem, 60)
+    print(f"=== LLM STACK ROUTER STATS (uptime {hrs:02d}:{mins:02d}:{secs:02d}) ===")
+    print(f"Router API : {rurl}\n")
+
+    print("--- Backends ---")
+    print(f"  {'NODE':14s} {'STATE':8s} {'INFL':>4s} {'REQS':>6s} {'ERRS':>5s} {'EMA_TTFT':>9s} {'EMA_LAT':>9s}  LAST MODEL")
+    for bname, info in (data.get("backends") or {}).items():
+        state = "ON" if info.get("enabled", True) else "OFF"
+        cd = info.get("cooldown_remaining") or 0
+        if cd > 0:
+            state = f"CD({cd}s)"
+        ttft = f"{info['ema_ttft_s']:.2f}s" if info.get("ema_ttft_s") is not None else "-"
+        lat = f"{info['ema_latency_s']:.2f}s" if info.get("ema_latency_s") is not None else "-"
+        last_m = info.get("last_model") or "-"
+        print(
+            f"  {bname:14s} {state:8s} {info.get('in_flight', 0):4d} "
+            f"{info.get('requests', 0):6d} {info.get('errors', 0):5d} {ttft:>9s} {lat:>9s}  {last_m}"
+        )
+
+    recent = data.get("recent") or []
+    limit = max(1, args.limit)
+    if recent:
+        print(f"\n--- Last {min(limit, len(recent))} routed request(s) ---")
+        for rec in recent[-limit:]:
+            pool_s = f" [{rec['pool']}]" if rec.get("pool") else ""
+            ttft_s = f"ttft={rec['ttft_s']:.2f}s " if rec.get("ttft_s") is not None else ""
+            lat_s = f"{rec['latency_s']:.2f}s" if rec.get("latency_s") is not None else "-"
+            print(
+                f"  [{rec.get('ts', '-')}] {rec.get('path', '-'):20s} "
+                f"{rec.get('requested', '-')}{pool_s} -> {rec.get('backend', '-')}:{rec.get('model', '-')} "
+                f"HTTP {rec.get('status', '-')} ({ttft_s}total={lat_s})"
+            )
+    else:
+        print("\n--- Recent requests: none yet ---")
+
+
 def cmd_logs():
     files = sorted(glob.glob(os.path.join(LOG_DIR, "*.log")))
     if not files:
@@ -3003,6 +3060,9 @@ def build_parser():
     sub.add_parser("stop", help="Stop router, all managed SSH tunnels, and local Ollama")
     sub.add_parser("restart", help="Restart the full stack")
     sub.add_parser("status", help="Show node status, GPU/VRAM usage, and roles")
+    p_stats = sub.add_parser("stats", help="Show router runtime metrics, backend latencies, and recent routed requests")
+    p_stats.add_argument("-n", "--limit", type=int, default=15, help="Max recent requests to display (default: 15)")
+    p_stats.add_argument("--json", action="store_true", help="Output raw JSON from /stats")
     sub.add_parser("logs", help="Show recent log entries")
 
     p_warm = sub.add_parser("warmup", help="Preload roles into memory")
@@ -3130,7 +3190,7 @@ def build_parser():
         "--strategy",
         choices=VALID_POOL_STRATEGIES,
         default="least-busy",
-        help="Routing strategy: least-busy (default), round-robin, or failover",
+        help="Routing strategy: least-busy (default), round-robin, failover, or fastest",
     )
     p_padd.add_argument("--desc", default="", help="Pool description")
 
@@ -3190,6 +3250,8 @@ def main():
         cmd_start()
     elif args.cmd == "status":
         cmd_status()
+    elif args.cmd == "stats":
+        cmd_stats(args)
     elif args.cmd == "logs":
         cmd_logs()
     elif args.cmd == "warmup":

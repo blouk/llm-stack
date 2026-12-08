@@ -4,9 +4,13 @@ Unified multi-machine OpenAI + Ollama HTTP router
 with role routing, load-balanced pools, and automatic failover.
 """
 
+from collections import deque
 import http.client
 import json
 import os
+import shutil
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -16,16 +20,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 STACK_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("LLM_STACK_CONFIG", os.path.join(STACK_DIR, "config.json"))
 EXAMPLE_CONFIG_PATH = os.path.join(STACK_DIR, "config.example.json")
+RUN_DIR = os.path.join(STACK_DIR, "run")
+LOG_DIR = os.path.join(STACK_DIR, "logs")
 
 COOLDOWN_SECONDS = 15.0
 CONNECT_TIMEOUT = 5.0
 READ_TIMEOUT = 600.0
-VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover")
+EMA_ALPHA = 0.3
+WATCHDOG_INTERVAL = float(os.environ.get("LLM_STACK_WATCHDOG_INTERVAL", "30"))
+VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover", "fastest")
 
+_started_at = time.time()
 _state_lock = threading.Lock()
 _in_flight = {}
 _rr_counters = {}
 _unhealthy_until = {}
+_metrics = {}
+_recent_requests = deque(maxlen=50)
+_tunnel_last_retry = {}
 
 
 def load_config():
@@ -73,6 +85,52 @@ def _mark_healthy(bname):
         _unhealthy_until.pop(bname, None)
 
 
+def _record_metric(bname, status, latency_s, ttft_s=None, model=None, path=None, requested=None, pool=None):
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    is_err = status is None or status >= 500
+    with _state_lock:
+        m = _metrics.setdefault(
+            bname,
+            {
+                "requests": 0,
+                "errors": 0,
+                "ema_latency_s": None,
+                "ema_ttft_s": None,
+                "last_status": None,
+                "last_model": None,
+                "last_ts": None,
+            },
+        )
+        m["requests"] += 1
+        if is_err:
+            m["errors"] += 1
+        elif latency_s is not None:
+            prev = m["ema_latency_s"]
+            m["ema_latency_s"] = latency_s if prev is None else (EMA_ALPHA * latency_s + (1.0 - EMA_ALPHA) * prev)
+            if ttft_s is not None:
+                prev_t = m["ema_ttft_s"]
+                m["ema_ttft_s"] = ttft_s if prev_t is None else (EMA_ALPHA * ttft_s + (1.0 - EMA_ALPHA) * prev_t)
+        m["last_status"] = status
+        if model:
+            m["last_model"] = model
+        m["last_ts"] = now_str
+
+        if path is not None:
+            _recent_requests.append(
+                {
+                    "ts": now_str,
+                    "path": path,
+                    "requested": requested,
+                    "pool": pool,
+                    "backend": bname,
+                    "model": model,
+                    "status": status,
+                    "ttft_s": round(ttft_s, 3) if ttft_s is not None else None,
+                    "latency_s": round(latency_s, 3) if latency_s is not None else None,
+                }
+            )
+
+
 def _backend_runtime_stats(bname):
     now = time.monotonic()
     with _state_lock:
@@ -81,7 +139,89 @@ def _backend_runtime_stats(bname):
         cooldown_remaining = max(0.0, until - now)
         if until and cooldown_remaining == 0.0:
             _unhealthy_until.pop(bname, None)
-    return in_flight, round(cooldown_remaining, 1)
+        m = dict(_metrics.get(bname, {}))
+    return in_flight, round(cooldown_remaining, 1), m
+
+
+def _tcp_port_open(host, port, timeout=0.5):
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_ssh_tunnel(bname, binfo):
+    """Reconnect a dropped SSH tunnel if its local forwarded port is no longer listening."""
+    local_port = binfo.get("local_port")
+    ssh_host = binfo.get("ssh_host")
+    if not local_port or not ssh_host:
+        return False
+    if _tcp_port_open("127.0.0.1", int(local_port), timeout=0.5):
+        return True
+
+    now = time.monotonic()
+    last = _tunnel_last_retry.get(bname, 0.0)
+    if now - last < max(15.0, WATCHDOG_INTERVAL):
+        return False
+    _tunnel_last_retry[bname] = now
+
+    remote_port = int(binfo.get("remote_port", 11434))
+    ssh_port = binfo.get("ssh_port")
+    autossh_bin = shutil.which("autossh")
+    env = os.environ.copy()
+    if autossh_bin:
+        env["AUTOSSH_GATETIME"] = "0"
+        cmd = [autossh_bin, "-M", "0", "-NT"]
+    else:
+        cmd = ["ssh", "-NT"]
+    cmd += [
+        "-o", "BatchMode=yes",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+    ]
+    if ssh_port:
+        cmd += ["-p", str(ssh_port)]
+    cmd += ["-L", f"127.0.0.1:{int(local_port)}:127.0.0.1:{remote_port}", ssh_host]
+
+    try:
+        os.makedirs(RUN_DIR, exist_ok=True)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        log_path = os.path.join(LOG_DIR, f"tunnel-{bname}.log")
+        with open(log_path, "ab") as lf:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+        with open(os.path.join(RUN_DIR, f"tunnel-{bname}.pid"), "w", encoding="utf-8") as pf:
+            pf.write(str(proc.pid))
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        sys.stdout.write(
+            f"[{ts}] [watchdog] Reopened SSH tunnel for '{bname}' (127.0.0.1:{local_port} -> {ssh_host}:{remote_port}, PID {proc.pid})\n"
+        )
+        sys.stdout.flush()
+        return True
+    except Exception as exc:
+        print(f"[watchdog] Failed to reopen SSH tunnel for '{bname}': {exc}", file=sys.stderr)
+        return False
+
+
+def _ssh_watchdog_loop(stop_event):
+    if WATCHDOG_INTERVAL <= 0:
+        return
+    while not stop_event.wait(WATCHDOG_INTERVAL):
+        try:
+            cfg = load_config()
+            for bname, binfo in cfg.get("backends", {}).items():
+                if is_enabled(binfo) and binfo.get("type") == "ssh":
+                    _ensure_ssh_tunnel(bname, binfo)
+        except Exception as exc:
+            print(f"[watchdog] Error: {exc}", file=sys.stderr)
 
 
 def backend_get_json(url, path, timeout=3.0):
@@ -184,6 +324,18 @@ def resolve_candidates(cfg, requested_model):
             if healthy:
                 if strategy == "least-busy":
                     healthy.sort(key=lambda item: (_in_flight.get(item[1][0], 0), item[0]))
+                    ordered = [item[1] for item in healthy]
+                elif strategy == "fastest":
+                    def _speed_key(item):
+                        idx_i, cand_i = item
+                        bn = cand_i[0]
+                        inflight = _in_flight.get(bn, 0)
+                        ema = (_metrics.get(bn) or {}).get("ema_latency_s")
+                        # Unmeasured backends get neutral 1.0s so they are probed once before being ranked
+                        score = ema if ema is not None else 1.0
+                        return (inflight, score, idx_i)
+
+                    healthy.sort(key=_speed_key)
                     ordered = [item[1] for item in healthy]
                 elif strategy == "round-robin":
                     pos = _rr_counters.get(requested_model, 0) % len(healthy)
@@ -294,7 +446,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                         print(f"Error checking backend {bname}: {e}", file=sys.stderr)
                 else:
                     tags, ps = None, None
-                in_flight, cooldown_remaining = _backend_runtime_stats(bname)
+                in_flight, cooldown_remaining, m = _backend_runtime_stats(bname)
+                ema_lat = m.get("ema_latency_s")
+                ema_ttft = m.get("ema_ttft_s")
                 backends_status[bname] = {
                     "type": binfo.get("type", "http"),
                     "enabled": enabled,
@@ -303,16 +457,52 @@ class RouterHandler(BaseHTTPRequestHandler):
                     "online": tags is not None,
                     "in_flight": in_flight,
                     "cooldown_remaining": cooldown_remaining,
+                    "requests": m.get("requests", 0),
+                    "errors": m.get("errors", 0),
+                    "ema_latency_s": round(ema_lat, 3) if ema_lat is not None else None,
+                    "ema_ttft_s": round(ema_ttft, 3) if ema_ttft is not None else None,
                     "models_count": len(tags.get("models", [])) if tags else 0,
-                    "loaded_models": [m.get("name") for m in (ps or {}).get("models", [])],
+                    "loaded_models": [mm.get("name") for mm in (ps or {}).get("models", [])],
                 }
             self._send_json(
                 200,
                 {
                     "status": "ok",
+                    "uptime_s": round(time.time() - _started_at, 1),
                     "backends": backends_status,
                     "roles": roles,
                     "pools": pools,
+                },
+            )
+            return
+
+        if path == "/stats":
+            stats_backends = {}
+            for bname, binfo in backends.items():
+                in_flight, cooldown_remaining, m = _backend_runtime_stats(bname)
+                ema_lat = m.get("ema_latency_s")
+                ema_ttft = m.get("ema_ttft_s")
+                stats_backends[bname] = {
+                    "enabled": is_enabled(binfo),
+                    "type": binfo.get("type", "http"),
+                    "in_flight": in_flight,
+                    "cooldown_remaining": cooldown_remaining,
+                    "requests": m.get("requests", 0),
+                    "errors": m.get("errors", 0),
+                    "ema_latency_s": round(ema_lat, 3) if ema_lat is not None else None,
+                    "ema_ttft_s": round(ema_ttft, 3) if ema_ttft is not None else None,
+                    "last_status": m.get("last_status"),
+                    "last_model": m.get("last_model"),
+                    "last_ts": m.get("last_ts"),
+                }
+            with _state_lock:
+                recent = list(_recent_requests)
+            self._send_json(
+                200,
+                {
+                    "uptime_s": round(time.time() - _started_at, 1),
+                    "backends": stats_backends,
+                    "recent": recent,
                 },
             )
             return
@@ -490,6 +680,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             host, port = parse_url(burl)
             conn = http.client.HTTPConnection(host, port, timeout=CONNECT_TIMEOUT)
             _acquire_backend(bname)
+            t_req = time.monotonic()
 
             try:
                 headers = {
@@ -505,11 +696,22 @@ class RouterHandler(BaseHTTPRequestHandler):
 
                 conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
                 resp = conn.getresponse()
+                ttft_s = time.monotonic() - t_req
 
                 if pool_name and not is_last and resp.status in (404, 500, 502, 503, 504):
                     resp.read()
                     if resp.status >= 500:
                         _mark_unhealthy(bname)
+                    _record_metric(
+                        bname,
+                        resp.status,
+                        time.monotonic() - t_req,
+                        ttft_s=ttft_s,
+                        model=real_model,
+                        path=path,
+                        requested=requested_model,
+                        pool=pool_name,
+                    )
                     attempts.append(f"{bname} ({burl}): HTTP {resp.status}")
                     self.log_message(
                         "Pool '%s' failover: %s returned HTTP %s, trying next candidate",
@@ -556,6 +758,29 @@ class RouterHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
+                total_s = time.monotonic() - t_req
+                _record_metric(
+                    bname,
+                    resp.status,
+                    total_s,
+                    ttft_s=ttft_s,
+                    model=real_model,
+                    path=path,
+                    requested=requested_model,
+                    pool=pool_name,
+                )
+                pool_tag = f" [pool:{pool_name}]" if pool_name else ""
+                self.log_message(
+                    "route %s model=%s%s -> %s:%s HTTP %d (ttft=%.2fs, total=%.2fs)",
+                    path,
+                    requested_model,
+                    pool_tag,
+                    bname,
+                    real_model,
+                    resp.status,
+                    ttft_s,
+                    total_s,
+                )
                 return
             except BrokenPipeError:
                 return
@@ -563,6 +788,15 @@ class RouterHandler(BaseHTTPRequestHandler):
                 if headers_sent:
                     return
                 _mark_unhealthy(bname)
+                _record_metric(
+                    bname,
+                    502,
+                    time.monotonic() - t_req,
+                    model=real_model,
+                    path=path,
+                    requested=requested_model,
+                    pool=pool_name,
+                )
                 attempts.append(f"{bname} ({burl}): {exc}")
                 if pool_name and not is_last:
                     self.log_message(
@@ -598,6 +832,10 @@ def main():
     cfg = load_config()
     host = cfg.get("router_host", "127.0.0.1")
     port = int(cfg.get("router_port", 11400))
+    stop_event = threading.Event()
+    if WATCHDOG_INTERVAL > 0:
+        wd = threading.Thread(target=_ssh_watchdog_loop, args=(stop_event,), daemon=True)
+        wd.start()
     server = ThreadingHTTPServer((host, port), RouterHandler)
     print(f"llm-stack router listening on http://{host}:{port}", flush=True)
     try:
@@ -605,6 +843,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         server.server_close()
 
 
