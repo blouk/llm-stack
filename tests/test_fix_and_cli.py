@@ -302,6 +302,42 @@ class TestModelsAndOpenCode(unittest.TestCase):
         self.assertEqual(args_doc.cmd, "doctor")
         args_pool = parser.parse_args(["pool", "add", "auto", "chat-general", "--strategy", "smart"])
         self.assertEqual(args_pool.strategy, "smart")
+        args_mode = parser.parse_args(["mode", "offload"])
+        self.assertEqual(args_mode.cmd, "mode")
+        self.assertEqual(args_mode.orchestration_mode, "offload")
+
+    def test_parent_child_helpers_and_mode_command(self):
+        legacy_cfg = {
+            "default_backend": "local",
+            "backends": {
+                "local": {"type": "local", "enabled": True, "url": "http://127.0.0.1:11434"},
+                "gpu2": {"type": "ssh", "enabled": True, "url": "http://127.0.0.1:11435"},
+            },
+        }
+        self.assertEqual(core.get_parent_backend(legacy_cfg), "local")
+        self.assertEqual(core.get_node_role(legacy_cfg, "local"), "parent")
+        self.assertEqual(core.get_node_role(legacy_cfg, "gpu2"), "child")
+        self.assertEqual(core.get_orchestration_mode(legacy_cfg), "parent-first")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(legacy_cfg, f)
+            with mock.patch.object(core, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(nodes, "CONFIG_PATH", cfg_path):
+                nodes.cmd_mode("offload")
+                self.assertEqual(core.get_orchestration_mode(core.load_config()), "offload")
+                nodes.cmd_mode("parent-first")
+                self.assertEqual(core.get_orchestration_mode(core.load_config()), "parent-first")
+                # Newly added node gets node_role='child'
+                add_args = types.SimpleNamespace(
+                    name="worker3", ssh=None, ssh_port=None, remote_port=11434, local_port=None,
+                    url="http://192.168.1.99:11434", desc="", replace=False, connect=False, auto=False,
+                )
+                with mock.patch.object(nodes, "router_is_up", return_value=False):
+                    nodes.cmd_node_add(add_args)
+                saved = core.load_config()
+                self.assertEqual(saved["backends"]["worker3"]["node_role"], "child")
 
 
 if __name__ == "__main__":

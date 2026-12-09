@@ -28,6 +28,8 @@ OLLAMA_BIN = (
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover", "fastest", "smart")
+VALID_NODE_ROLES = ("parent", "child")
+VALID_ORCHESTRATION_MODES = ("parent-first", "offload")
 
 
 def ensure_dirs():
@@ -156,6 +158,37 @@ def router_url(cfg):
 
 def is_enabled(binfo):
     return binfo.get("enabled", True) is not False
+
+
+def get_parent_backend(cfg):
+    """Return the name of the orchestrating parent backend (explicit node_role='parent', else default_backend/local)."""
+    backends = (cfg or {}).get("backends") or {}
+    for bname, binfo in backends.items():
+        if isinstance(binfo, dict) and binfo.get("node_role") == "parent":
+            return bname
+    default_b = (cfg or {}).get("default_backend", "local")
+    if default_b in backends:
+        return default_b
+    for bname, binfo in backends.items():
+        if isinstance(binfo, dict) and binfo.get("type") == "local":
+            return bname
+    return default_b
+
+
+def get_node_role(cfg, bname, binfo=None):
+    """Return 'parent' or 'child' for a backend, inferring cleanly for legacy configs without node_role."""
+    if binfo is None:
+        binfo = ((cfg or {}).get("backends") or {}).get(bname) or {}
+    explicit = binfo.get("node_role") if isinstance(binfo, dict) else None
+    if explicit in VALID_NODE_ROLES:
+        return explicit
+    return "parent" if bname == get_parent_backend(cfg) else "child"
+
+
+def get_orchestration_mode(cfg):
+    """Return the active cluster orchestration mode ('parent-first' or 'offload')."""
+    mode = (cfg or {}).get("orchestration_mode", "parent-first")
+    return mode if mode in VALID_ORCHESTRATION_MODES else "parent-first"
 
 
 def http_get_json(url, timeout=2.5):

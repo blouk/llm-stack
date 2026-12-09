@@ -8,6 +8,8 @@ import time
 from .core import (
     CONFIG_PATH,
     base_model_key,
+    get_node_role,
+    get_parent_backend,
     http_get_json,
     http_post_json,
     is_enabled,
@@ -287,6 +289,8 @@ def suggest_pulls_for_hardware(hw, models):
         if not has_agent:
             tips.append("qwen3:8b")
     elif vram >= 5.0:
+        if ram >= 24.0 and not has_deep:
+            tips.append("qwen3-coder:30b")
         if not has_coder:
             tips.append("qwen2.5-coder:7b")
         if not has_fast:
@@ -357,11 +361,14 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
     Returns (roles_dict, pools_dict, backend_updates_dict, pull_tips_dict).
     """
     backends = cfg.get("backends", {})
-    sorted_nodes = sorted(
-        node_reports.items(),
-        key=lambda item: _node_tier_score(item[0], backends.get(item[0], {}), item[1]["hw"], item[1]["models"]),
-        reverse=True,
-    )
+    parent_node = get_parent_backend(cfg)
+
+    def _node_rank_key(item):
+        bname, rep = item
+        is_parent = 1 if bname == parent_node else 0
+        return (is_parent, _node_tier_score(bname, backends.get(bname, {}), rep["hw"], rep["models"]))
+
+    sorted_nodes = sorted(node_reports.items(), key=_node_rank_key, reverse=True)
 
     roles = {}
     backend_updates = {}
@@ -375,7 +382,8 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
     compaction_candidates = [] # (sort_key, role_name)  -- high-RAM 16k+ nodes first
     fast_candidates = []       # (sort_key, role_name)
 
-    primary_node = sorted_nodes[0][0] if sorted_nodes else None
+    # Anchor primary coordinator role to parent node whenever parent is online
+    primary_node = parent_node if parent_node in node_reports else (sorted_nodes[0][0] if sorted_nodes else None)
 
     for rank_idx, (bname, rep) in enumerate(sorted_nodes):
         binfo = backends.get(bname, {})
@@ -385,6 +393,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
 
         tuning = _backend_tuning(hw)
         b_upd = dict(tuning)
+        b_upd["node_role"] = "parent" if bname == parent_node else "child"
         if not binfo.get("description"):
             desc = _format_hw_desc(hw, binfo)
             if desc:
@@ -693,8 +702,9 @@ def cmd_auto(args):
         vram_s = f"{hw['vram_gb']:.1f} GB VRAM" if hw["vram_gb"] else "no dedicated VRAM"
         ram_s = f"{hw['ram_gb']:.1f} GB RAM" if hw["ram_gb"] else "RAM unknown"
         b_upd = backend_updates.get(bname, {})
+        nrole = b_upd.get("node_role") or get_node_role(cfg, bname)
         print(
-            f"\n--- {bname} ({gpu_s} | {vram_s} | {ram_s} | "
+            f"\n--- {bname} [{nrole}] ({gpu_s} | {vram_s} | {ram_s} | "
             f"max_conc={b_upd.get('max_concurrency', 1)}) ---"
         )
         if not rep["models"]:
@@ -739,6 +749,7 @@ def cmd_auto(args):
         cfg.setdefault("roles", {}).update(roles)
         cfg.setdefault("pools", {}).update(pools)
 
+    cfg.setdefault("orchestration_mode", "parent-first")
     for bname, b_upd in backend_updates.items():
         if bname in cfg.get("backends", {}):
             for k, v in b_upd.items():

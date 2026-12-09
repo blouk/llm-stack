@@ -16,6 +16,9 @@ from .core import (
     RUN_DIR,
     RequestCancelled,
     ensure_dirs,
+    get_node_role,
+    get_orchestration_mode,
+    get_parent_backend,
     http_get_json,
     http_is_up,
     http_post_json,
@@ -1214,9 +1217,19 @@ def cmd_review(args):
     if not reviewers:
         print("Error: no reachable machine available for review.")
         sys.exit(1)
+
+    orch_mode = get_orchestration_mode(cfg)
+    parent_b = get_parent_backend(cfg)
+    if not args.roles and orch_mode == "offload":
+        child_revs = [r for r in reviewers if get_node_role(cfg, r["node"]) == "child"]
+        if child_revs:
+            reviewers = child_revs
+
     if getattr(args, "fast", False) and not args.roles and len(reviewers) > 1:
-        default_b = cfg.get("default_backend", "local")
-        fast_pick = next((r for r in reviewers if r["node"] == default_b), reviewers[0])
+        if orch_mode == "offload":
+            fast_pick = next((r for r in reviewers if get_node_role(cfg, r["node"]) == "child"), reviewers[0])
+        else:
+            fast_pick = next((r for r in reviewers if r["node"] == parent_b), reviewers[0])
         reviewers = [fast_pick]
 
     chunk_chars = _compute_chunk_budget(
@@ -1659,7 +1672,12 @@ def cmd_review(args):
 
         ranked_reviewers = sorted(
             best_by_target.values(),
-            key=lambda r: (r["node"] not in failed_nodes, r.get("ctx", 8192) >= 16384, r["tps"]),
+            key=lambda r: (
+                r["node"] not in failed_nodes,
+                (get_node_role(cfg, r["node"]) == "child") if orch_mode == "offload" else True,
+                r.get("ctx", 8192) >= 16384,
+                r["tps"],
+            ),
             reverse=True,
         )
 

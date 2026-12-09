@@ -2,22 +2,25 @@
   "router_host": "127.0.0.1",
   "router_port": 11400,
   "default_backend": "local",
+  "orchestration_mode": "parent-first",
   "backends": {
     "local": {
       "type": "local",
+      "node_role": "parent",
       "enabled": true,
       "port": 11434,
       "url": "http://127.0.0.1:11434",
-      "description": "Local Ollama GPU"
+      "description": "Local Ollama GPU (parent orchestrator)"
     },
     "remote1": {
       "type": "ssh",
+      "node_role": "child",
       "enabled": false,
       "ssh_host": "remote-alias",
       "remote_port": 11434,
       "local_port": 11435,
       "url": "http://127.0.0.1:11435",
-      "description": "Remote Ollama via SSH tunnel"
+      "description": "Remote Ollama child worker via SSH tunnel"
     }
   },
   "roles": {

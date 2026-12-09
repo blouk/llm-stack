@@ -150,6 +150,35 @@ class TestHardwareAutoConfig(unittest.TestCase):
         self.assertEqual(pools["auto-architect"]["targets"][:2], ["nwi-agent", "lou-agent"])
         self.assertFalse(any("deepseek-r1" in r["model"] for r in roles.values()))
 
+    def test_parent_node_stays_anchored_even_when_child_has_stronger_gpu(self):
+        cfg = {
+            "default_backend": "local",
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True},
+                "big-child": {"type": "ssh", "node_role": "child", "enabled": True},
+            },
+        }
+        reports = {
+            "local": {
+                "hw": {"gpu": "RTX 3060 Ti", "vram_gb": 8.0, "ram_gb": 16.0, "gpu_vendor": "nvidia"},
+                "models": [
+                    {"name": "qwen3:8b", "size_gb": 4.9, "params_b": 8.2, "has_tools": True, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": 60.0},
+                ],
+            },
+            "big-child": {
+                "hw": {"gpu": "RTX 4090", "vram_gb": 24.0, "ram_gb": 64.0, "gpu_vendor": "nvidia"},
+                "models": [
+                    {"name": "qwen3-coder:30b", "size_gb": 17.3, "params_b": 30.5, "has_tools": True, "is_coder": True, "is_reasoner": False, "is_uncensored": False, "tps": 120.0},
+                ],
+            },
+        }
+        roles, _, b_upd, _ = autoconfig.build_recommended_config(cfg, reports, zero_swap=True)
+        # Parent stays anchored as primary coordinator (chat-general), child becomes deep worker
+        self.assertEqual(b_upd["local"]["node_role"], "parent")
+        self.assertEqual(b_upd["big-child"]["node_role"], "child")
+        self.assertEqual(roles["chat-general"]["backend"], "local")
+        self.assertEqual(roles["big-child-deep"]["backend"], "big-child")
+
 
 if __name__ == "__main__":
     unittest.main()

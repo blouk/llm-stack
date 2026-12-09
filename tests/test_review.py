@@ -422,6 +422,48 @@ class TestReviewStragglerRescue(unittest.TestCase):
         # Even though lou had higher tok/s on chunk 1, it retired on chunk 2 so synthesis must pick healthy local directly!
         self.assertEqual(synth_models, ["chat-general"])
 
+    def test_review_offload_mode_skips_parent_when_children_are_online(self):
+        used_models = []
+
+        def fake_post(url, payload, timeout=240.0, cancel_event=None):
+            used_models.append(payload["model"])
+            return ({"message": {"content": "No concrete bugs found."}, "eval_count": 6, "eval_duration": 10**8}, "lou", "m")
+
+        cfg_offload = {
+            "router_host": "127.0.0.1",
+            "router_port": 11400,
+            "default_backend": "local",
+            "orchestration_mode": "offload",
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True, "url": "http://127.0.0.1:11434"},
+                "lou": {"type": "ssh", "node_role": "child", "enabled": True, "url": "http://127.0.0.1:11435"},
+            },
+        }
+        fake_reviewers = [
+            {"node": "local", "target": "chat-general", "model": "m", "ctx": 16384},
+            {"node": "lou", "target": "lou-deep", "model": "m", "ctx": 16384},
+        ]
+        args = types.SimpleNamespace(
+            diff=False, branch=None, commit=None, files=["llm-stack"], ext=None,
+            list_files=False, chunk_size=14000, max_chunks=24, no_chunk=False,
+            max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
+            raw=False, no_synth=True, synth_role=None, no_static=True,
+            think=False, save=None, fast=False,
+        )
+        orig_open = open
+
+        def safe_open(path, mode="r", *a, **kw):
+            return mock.mock_open().return_value if "w" in mode else orig_open(path, mode, *a, **kw)
+
+        with mock.patch.object(review, "load_config", return_value=cfg_offload), \
+             mock.patch.object(review, "http_is_up", return_value=True), \
+             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+             mock.patch.object(review, "http_post_json", side_effect=fake_post), \
+             mock.patch("builtins.open", side_effect=safe_open):
+            review.cmd_review(args)
+
+        self.assertEqual(used_models, ["lou-deep"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,11 +18,15 @@ from .core import (
     OLLAMA_BIN,
     RUN_DIR,
     STACK_DIR,
+    VALID_ORCHESTRATION_MODES,
     VALID_POOL_STRATEGIES,
     baked_ctx_model_name,
     build_ssh_tunnel_cmd,
     ensure_dirs,
     find_free_local_port,
+    get_node_role,
+    get_orchestration_mode,
+    get_parent_backend,
     http_get_json,
     http_is_up,
     http_post_json,
@@ -238,23 +242,80 @@ def cmd_stop():
         stop_pidfile(fname.replace(".pid", ""), fname)
 
 
+def _ordered_backends_parent_first(cfg):
+    """Return list of (bname, binfo, node_role) with the parent orchestrator first, followed by children."""
+    backends = cfg.get("backends", {})
+    parents = []
+    children = []
+    for name, binfo in backends.items():
+        nrole = get_node_role(cfg, name, binfo)
+        if nrole == "parent":
+            parents.append((name, binfo, nrole))
+        else:
+            children.append((name, binfo, nrole))
+    return parents + children
+
+
+def cmd_mode(mode_arg=None):
+    """Inspect or switch cluster orchestration mode ('parent-first' or 'offload') with instant router hot-reload."""
+    cfg = load_config()
+    parent_b = get_parent_backend(cfg)
+    cur_mode = get_orchestration_mode(cfg)
+    children = [n for n, b in cfg.get("backends", {}).items() if get_node_role(cfg, n, b) == "child"]
+
+    if not mode_arg:
+        print("=== LLM STACK ORCHESTRATION MODE ===")
+        print(f"Parent (coordinator) : {parent_b}")
+        print(f"Children (workers)   : {', '.join(children) if children else '(none)'}")
+        print(f"Active mode          : {cur_mode}")
+        print()
+        print("Available modes (hot-reloaded immediately, no restart needed):")
+        print("  parent-first  Interactive/fast loop on parent; deep/architect/review/compaction delegated to children")
+        print("  offload       Parent orchestrates only; inference prioritized on healthy children (frees parent GPU)")
+        return
+
+    new_mode = mode_arg.strip().lower()
+    if new_mode not in VALID_ORCHESTRATION_MODES:
+        print(f"Error: invalid orchestration mode '{mode_arg}'. Choose from: {', '.join(VALID_ORCHESTRATION_MODES)}")
+        sys.exit(1)
+
+    cfg["orchestration_mode"] = new_mode
+    save_config(cfg)
+    if new_mode == "offload":
+        detail = f"inference prioritized on healthy children ({', '.join(children) or 'none'}); parent '{parent_b}' kept as fallback"
+    else:
+        detail = f"interactive/fast loop on parent '{parent_b}'; heavy tasks delegated to children"
+    print(f"Orchestration mode set to '{new_mode}' (active immediately): {detail}")
+
+
 def cmd_status():
     cfg = load_config()
     rurl = router_url(cfg)
     r_up = router_is_up(rurl)
+    parent_b = get_parent_backend(cfg)
+    orch_mode = get_orchestration_mode(cfg)
 
     print("=== LLM STACK STATUS ===")
     print(f"Router API ({rurl}) : {'UP' if r_up else 'DOWN'}")
+    print(f"Topology             : parent={parent_b} | mode={orch_mode}")
     print()
 
-    for name, binfo in cfg.get("backends", {}).items():
+    ordered_nodes = _ordered_backends_parent_first(cfg)
+    child_names = [n for n, _, r in ordered_nodes if r == "child"]
+
+    for name, binfo, nrole in ordered_nodes:
         enabled = is_enabled(binfo)
         btype = binfo.get("type", "http")
         url = binfo["url"]
         desc = binfo.get("description", "")
+        if nrole == "parent":
+            prefix = ""
+        else:
+            branch = "└── " if name == child_names[-1] else "├── "
+            prefix = branch
 
         if not enabled:
-            print(f"--- {name} [{btype} | DISABLED] ({url}) ---")
+            print(f"{prefix}--- {name} [{nrole} | {btype} | DISABLED] ({url}) ---")
             if desc:
                 print(f"  Info : {desc}")
             print("  (disabled)")
@@ -263,7 +324,7 @@ def cmd_status():
         tags = http_get_json(f"{url}/api/tags")
         ps = http_get_json(f"{url}/api/ps") if tags is not None else None
         up_lbl = "UP" if tags is not None else "DOWN"
-        print(f"--- {name} [{btype} | {up_lbl}] ({url}) ---")
+        print(f"{prefix}--- {name} [{nrole} | {btype} | {up_lbl}] ({url}) ---")
         if desc:
             print(f"  Info : {desc}")
         if tags is None:
@@ -308,9 +369,12 @@ def cmd_status():
 
 def cmd_node_list():
     cfg = load_config()
-    print(f"{'NAME':14s} {'STATE':10s} {'TYPE':6s} {'ONLINE':7s} {'ENDPOINT':26s} {'TARGET / DESCRIPTION'}")
-    print("-" * 95)
-    for name, binfo in cfg.get("backends", {}).items():
+    print(f"Orchestration: parent={get_parent_backend(cfg)} | mode={get_orchestration_mode(cfg)}\n")
+    print(f"{'NODE':18s} {'ROLE':7s} {'STATE':9s} {'TYPE':6s} {'ONLINE':7s} {'ENDPOINT':26s} {'TARGET / DESCRIPTION'}")
+    print("-" * 105)
+    ordered_nodes = _ordered_backends_parent_first(cfg)
+    child_names = [n for n, _, r in ordered_nodes if r == "child"]
+    for name, binfo, nrole in ordered_nodes:
         enabled = is_enabled(binfo)
         btype = binfo.get("type", "http")
         url = binfo["url"]
@@ -323,8 +387,12 @@ def cmd_node_list():
         if btype == "ssh":
             extra = f"ssh:{binfo.get('ssh_host')}:{binfo.get('remote_port', 11434)} "
         desc = binfo.get("description", "")
+        if nrole == "parent":
+            disp_name = name
+        else:
+            disp_name = ("└── " if name == child_names[-1] else "├── ") + name
         print(
-            f"{name:14s} {'enabled' if enabled else 'disabled':10s} {btype:6s} {online:7s} "
+            f"{disp_name:18s} {nrole:7s} {'enabled' if enabled else 'disabled':9s} {btype:6s} {online:7s} "
             f"{url:26s} {extra}{desc}"
         )
 
@@ -352,12 +420,13 @@ def cmd_node_add(args):
         local_port = args.local_port or find_free_local_port(cfg)
         entry = {
             "type": "ssh",
+            "node_role": "child",
             "enabled": True,
             "ssh_host": args.ssh,
             "remote_port": args.remote_port,
             "local_port": local_port,
             "url": f"http://127.0.0.1:{local_port}",
-            "description": args.desc or f"Remote machine via SSH ({args.ssh})",
+            "description": args.desc or f"Remote child worker via SSH ({args.ssh})",
         }
         if args.ssh_port:
             entry["ssh_port"] = args.ssh_port
@@ -368,9 +437,10 @@ def cmd_node_add(args):
             sys.exit(1)
         entry = {
             "type": "http",
+            "node_role": "child",
             "enabled": True,
             "url": args.url.rstrip("/"),
-            "description": args.desc or f"Direct HTTP endpoint ({args.url})",
+            "description": args.desc or f"Direct HTTP child worker ({args.url})",
         }
 
     backends[name] = entry
@@ -401,8 +471,8 @@ def cmd_node_remove(args):
     if name not in backends:
         print(f"Error: node '{name}' not found.")
         sys.exit(1)
-    if name == "local" and not args.force:
-        print("Error: use 'llm-stack node disable local' or pass --force to remove 'local'.")
+    if (name == "local" or get_node_role(cfg, name, backends[name]) == "parent") and not args.force:
+        print(f"Error: '{name}' is the orchestrating parent node. Use 'llm-stack node disable {name}' or pass --force.")
         sys.exit(1)
 
     binfo = backends[name]
@@ -905,9 +975,14 @@ def cmd_doctor(fix=False):
     if unbaked:
         print(f"  Tip: run 'llm-stack model sync-ctx --update-config' to bake {unbaked} role(s).")
 
-    # 4. Smart pool check
+    # 4. Topology & smart pool check
+    parent_b = get_parent_backend(cfg)
+    orch_mode = get_orchestration_mode(cfg)
+    child_nodes = [n for n, b in cfg.get("backends", {}).items() if get_node_role(cfg, n, b) == "child" and is_enabled(b)]
+    online_children = [n for n in child_nodes if n not in offline_backends]
+    print("\n--- Topology & Smart Stacking Pools ---")
+    print(f"  [OK]   Parent orchestrator: {parent_b} | mode={orch_mode} | active children: {len(online_children)}/{len(child_nodes)}")
     pools = cfg.get("pools", {})
-    print("\n--- Smart Stacking Pools ---")
     if "auto" in pools and pools["auto"].get("strategy") == "smart":
         print(f"  [OK]   Meta-pool 'auto' [smart] -> {', '.join(pools['auto'].get('targets', []))}")
     else:
@@ -930,12 +1005,23 @@ def cmd_stats(args):
     hrs, rem = divmod(uptime_s, 3600)
     mins, secs = divmod(rem, 60)
     aff_n = data.get("affinity_sessions", 0)
-    print(f"=== LLM STACK ROUTER STATS (uptime {hrs:02d}:{mins:02d}:{secs:02d} | KV sessions: {aff_n}) ===")
-    print(f"Router API : {rurl}\n")
+    parent_b = data.get("parent_backend") or get_parent_backend(cfg)
+    orch_mode = data.get("orchestration_mode") or get_orchestration_mode(cfg)
+    print(
+        f"=== LLM STACK ROUTER STATS (uptime {hrs:02d}:{mins:02d}:{secs:02d} | "
+        f"mode: {orch_mode} | KV sessions: {aff_n}) ==="
+    )
+    print(f"Router API : {rurl} (parent: {parent_b})\n")
 
     print("--- Backends ---")
-    print(f"  {'NODE':12s} {'STATE':8s} {'SLOT':>5s} {'REQS':>5s} {'ERRS':>4s} {'TTFT':>7s} {'LAT':>7s}  WARM VRAM")
-    for bname, info in (data.get("backends") or {}).items():
+    print(f"  {'NODE':12s} {'ROLE':6s} {'STATE':9s} {'SLOT':>5s} {'REQS':>5s} {'ERRS':>4s} {'TTFT':>7s} {'LAT':>7s}  WARM VRAM")
+    backends_data = data.get("backends") or {}
+    sorted_items = sorted(
+        backends_data.items(),
+        key=lambda item: (0 if (item[1].get("node_role") or get_node_role(cfg, item[0])) == "parent" else 1),
+    )
+    for bname, info in sorted_items:
+        nrole = info.get("node_role") or get_node_role(cfg, bname)
         state = "ON" if info.get("enabled", True) else "OFF"
         cd = info.get("cooldown_remaining") or 0
         if cd > 0:
@@ -946,7 +1032,7 @@ def cmd_stats(args):
         warm_list = info.get("loaded_models") or []
         warm_s = ", ".join(warm_list) if warm_list else (info.get("last_model") or "-")
         print(
-            f"  {bname:12s} {state:8s} {slot:>5s} "
+            f"  {bname:12s} {nrole:6s} {state:9s} {slot:>5s} "
             f"{info.get('requests', 0):5d} {info.get('errors', 0):4d} {ttft:>7s} {lat:>7s}  {warm_s}"
         )
 

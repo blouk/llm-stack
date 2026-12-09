@@ -12,6 +12,9 @@ import time
 
 from .core import (
     RUN_DIR,
+    get_node_role,
+    get_orchestration_mode,
+    get_parent_backend,
     http_is_up,
     http_post_json,
     load_config,
@@ -423,8 +426,15 @@ def cmd_fix(args):
         if not reviewers:
             print("Error: no reachable machine available.")
             sys.exit(1)
-        # Prefer local coder if online, otherwise first discovered reviewer
-        preferred = next((r for r in reviewers if r["node"] == cfg.get("default_backend", "local")), reviewers[0])
+        # In parent-first mode prefer parent coder; in offload mode prefer a healthy child worker
+        parent_b = get_parent_backend(cfg)
+        if get_orchestration_mode(cfg) == "offload":
+            preferred = next(
+                (r for r in reviewers if get_node_role(cfg, r["node"]) == "child"),
+                reviewers[0],
+            )
+        else:
+            preferred = next((r for r in reviewers if r["node"] == parent_b), reviewers[0])
         fixer_target = preferred["target"]
 
     print(f"=== SAFE FIX MODE (model: {fixer_target}) ===")

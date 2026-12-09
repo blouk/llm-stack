@@ -13,11 +13,12 @@ import time
 
 from llm_stack.autoconfig import cmd_auto, cmd_sync
 from llm_stack.chat import cmd_ask, cmd_delegate, cmd_test, cmd_warmup
-from llm_stack.core import VALID_POOL_STRATEGIES
+from llm_stack.core import VALID_ORCHESTRATION_MODES, VALID_POOL_STRATEGIES
 from llm_stack.fix import cmd_fix
 from llm_stack.nodes import (
     cmd_doctor,
     cmd_logs,
+    cmd_mode,
     cmd_model_list,
     cmd_model_sync_ctx,
     cmd_node_add,
@@ -55,6 +56,13 @@ def build_parser():
     p_stats.add_argument("--json", action="store_true", help="Output raw JSON from /stats")
     p_doc = sub.add_parser("doctor", help="Audit Ollama engine optimizations (Flash Attention, KV q8_0, num_ctx) and smart pools")
     p_doc.add_argument("--fix", action="store_true", help="Interactively apply missing Ollama systemd drop-ins on remote SSH nodes")
+    p_mode = sub.add_parser("mode", help="Inspect or switch parent/child orchestration mode (parent-first | offload)")
+    p_mode.add_argument(
+        "orchestration_mode",
+        nargs="?",
+        choices=VALID_ORCHESTRATION_MODES,
+        help="parent-first (interactive loop on parent, delegate heavy tasks) or offload (free parent GPU, route to children)",
+    )
     sub.add_parser("logs", help="Show recent log entries")
 
     p_auto = sub.add_parser("auto", help="Probe node hardware/models and recommend or apply Zero-Swap roles & smart pools")
@@ -290,6 +298,8 @@ def main():
         cmd_stats(args)
     elif args.cmd == "doctor":
         cmd_doctor(fix=getattr(args, "fix", False))
+    elif args.cmd == "mode":
+        cmd_mode(args.orchestration_mode)
     elif args.cmd == "auto":
         cmd_auto(args)
     elif args.cmd == "sync":

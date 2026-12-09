@@ -25,7 +25,13 @@ STACK_DIR = os.path.dirname(os.path.abspath(__file__))
 if STACK_DIR not in sys.path:
     sys.path.insert(0, STACK_DIR)
 
-from llm_stack.core import build_ssh_tunnel_cmd, normalize_model_name  # noqa: E402
+from llm_stack.core import (  # noqa: E402
+    build_ssh_tunnel_cmd,
+    get_node_role,
+    get_orchestration_mode,
+    get_parent_backend,
+    normalize_model_name,
+)
 
 CONFIG_PATH = os.environ.get("LLM_STACK_CONFIG", os.path.join(STACK_DIR, "config.json"))
 EXAMPLE_CONFIG_PATH = os.path.join(STACK_DIR, "config.example.json")
@@ -647,6 +653,7 @@ def _infer_candidate_meta(cfg, target, bname, real_model, opts):
         "is_coder": ("coder" in low or "code" in low),
         "max_concurrency": max(1, max_conc),
         "vram_constrained": vram_constrained,
+        "node_role": get_node_role(cfg, bname, binfo),
     }
 
 
@@ -720,7 +727,7 @@ def _resolve_pool_targets_with_meta(cfg, pool_info):
     return resolved, errors
 
 
-def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_hit):
+def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_hit, orch_mode="parent-first"):
     """Rank pool candidates under _state_lock. Caller MUST hold _state_lock."""
     est_tokens = req_info.get("est_tokens", 0)
     has_tools = bool(req_info.get("has_tools", False))
@@ -744,6 +751,8 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
 
     ordered = []
     if healthy:
+        offload_pool = (orch_mode == "offload") and any(item[2].get("node_role") == "child" for item in healthy)
+
         if strategy == "smart":
             # 1. Hard context & tool filtering (soft fallback if none qualify)
             eligible = healthy
@@ -772,7 +781,10 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
                     ctx_filtered = True
                     ctx_soft_fallback = True
 
-            # 2. DualMap composite scoring: KVHit + WarmVRAM + IntentFit - InFlight - Latency - SwapPenalty
+            # 2. DualMap composite scoring: KVHit + WarmVRAM + IntentFit + Orchestration - InFlight - Latency - SwapPenalty
+            offload_eligible = (orch_mode == "offload") and any(
+                item[2].get("node_role") == "child" for item in eligible
+            )
             scored = []
             for idx_i, cand_i, meta_i in eligible:
                 bn, _, rm, _ = cand_i
@@ -781,6 +793,7 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
                 loaded = _vram_loaded.get(bn) or set()
                 ema = (_metrics.get(bn) or {}).get("ema_latency_s")
                 lat = ema if ema is not None else 1.5
+                nrole = meta_i.get("node_role", "child")
 
                 score = 0.0
                 tags = [f"smart:{intent}"]
@@ -793,7 +806,7 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
                 if is_kv_hit:
                     score += 50.0
                     tags.append("kv-hit")
-                    if inflight >= max_conc:
+                    if inflight >= max_conc and not (offload_eligible and nrole == "parent"):
                         sticky_target = (bn, max_conc)
 
                 if _is_model_warm(loaded, rm):
@@ -804,6 +817,23 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
                     tags.append("swap-pen")
 
                 score += _intent_fit_bonus(intent, has_tools, meta_i)
+
+                # Topology-aware orchestration policy (parent-first vs offload)
+                if offload_eligible:
+                    if nrole == "child":
+                        score += 45.0
+                        tags.append("offload:child")
+                    else:
+                        score -= 45.0
+                        tags.append("parent-reserve")
+                elif orch_mode == "parent-first":
+                    if nrole == "parent" and intent in ("trivial", "general"):
+                        score += 6.0
+                        tags.append("parent")
+                    elif nrole == "child" and intent == "deep" and meta_i["tier"] == "deep":
+                        score += 6.0
+                        tags.append("child-delegate")
+
                 score -= inflight * 35.0
                 if inflight >= max_conc:
                     score -= 60.0
@@ -830,12 +860,17 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
                 bn, _, rm, _ = cand_i
                 inflight = _in_flight.get(bn, 0)
                 saturated = 1 if inflight >= meta_i["max_concurrency"] else 0
+                nrole = meta_i.get("node_role", "child")
+                role_rank = (0 if nrole == "child" else 1) if offload_pool else 0
                 is_kv_hit = aff_hit == (bn, rm)
                 kv_bonus = 0 if (is_kv_hit and not saturated) else 1
-                reasons[(bn, rm)] = "least-busy+kv-hit" if kv_bonus == 0 else "least-busy"
-                if is_kv_hit and saturated:
+                tag = "least-busy+kv-hit" if kv_bonus == 0 else "least-busy"
+                if offload_pool:
+                    tag += "+offload" if nrole == "child" else "+parent-reserve"
+                reasons[(bn, rm)] = tag
+                if is_kv_hit and saturated and not (offload_pool and nrole == "parent"):
                     sticky_target = (bn, meta_i["max_concurrency"])
-                keyed.append(((saturated, kv_bonus, inflight, idx_i), cand_i))
+                keyed.append(((role_rank, saturated, kv_bonus, inflight, idx_i), cand_i))
             keyed.sort(key=lambda x: x[0])
             ordered = [item[1] for item in keyed]
 
@@ -845,37 +880,63 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
                 bn, _, rm, _ = cand_i
                 inflight = _in_flight.get(bn, 0)
                 saturated = 1 if inflight >= meta_i["max_concurrency"] else 0
+                nrole = meta_i.get("node_role", "child")
+                role_rank = (0 if nrole == "child" else 1) if offload_pool else 0
                 ema = (_metrics.get(bn) or {}).get("ema_latency_s")
                 lat_score = ema if ema is not None else 1.0
                 warm_bonus = -0.3 if _is_model_warm(_vram_loaded.get(bn) or set(), rm) else 0.0
                 is_kv_hit = aff_hit == (bn, rm)
                 kv_bonus = -0.5 if is_kv_hit else 0.0
-                if is_kv_hit and saturated:
+                if is_kv_hit and saturated and not (offload_pool and nrole == "parent"):
                     sticky_target = (bn, meta_i["max_concurrency"])
                 tag = "fastest"
                 if kv_bonus < 0:
                     tag += "+kv-hit"
                 if warm_bonus < 0:
                     tag += "+warm"
+                if offload_pool:
+                    tag += "+offload" if nrole == "child" else "+parent-reserve"
                 reasons[(bn, rm)] = tag
-                keyed.append(((saturated, inflight, lat_score + warm_bonus + kv_bonus, idx_i), cand_i))
+                keyed.append(((role_rank, saturated, inflight, lat_score + warm_bonus + kv_bonus, idx_i), cand_i))
             keyed.sort(key=lambda x: x[0])
             ordered = [item[1] for item in keyed]
 
         elif strategy == "round-robin":
-            pos = _rr_counters.get(requested_model, 0) % len(healthy)
-            _rr_counters[requested_model] = pos + 1
-            rotated = healthy[pos:] + healthy[:pos]
-            ordered = [item[1] for item in rotated]
-            for _, cand_i, _ in rotated:
-                reasons[(cand_i[0], cand_i[2])] = "round-robin"
+            if offload_pool:
+                children = [item for item in healthy if item[2].get("node_role") == "child"]
+                parents = [item for item in healthy if item[2].get("node_role") != "child"]
+                pos = _rr_counters.get(requested_model, 0) % len(children)
+                _rr_counters[requested_model] = pos + 1
+                rotated = children[pos:] + children[:pos]
+                ordered = [item[1] for item in rotated] + [item[1] for item in parents]
+                for _, cand_i, _ in rotated:
+                    reasons[(cand_i[0], cand_i[2])] = "round-robin+offload"
+                for _, cand_i, _ in parents:
+                    reasons[(cand_i[0], cand_i[2])] = "round-robin+parent-reserve"
+            else:
+                pos = _rr_counters.get(requested_model, 0) % len(healthy)
+                _rr_counters[requested_model] = pos + 1
+                rotated = healthy[pos:] + healthy[:pos]
+                ordered = [item[1] for item in rotated]
+                for _, cand_i, _ in rotated:
+                    reasons[(cand_i[0], cand_i[2])] = "round-robin"
 
         else:  # failover
             ordered = []
-            for _, cand_i, _ in healthy:
-                bn, _, rm, _ = cand_i
-                reasons[(bn, rm)] = "failover"
-                ordered.append(cand_i)
+            if offload_pool:
+                for _, cand_i, meta_i in healthy:
+                    if meta_i.get("node_role") == "child":
+                        reasons[(cand_i[0], cand_i[2])] = "failover+offload"
+                        ordered.append(cand_i)
+                for _, cand_i, meta_i in healthy:
+                    if meta_i.get("node_role") != "child":
+                        reasons[(cand_i[0], cand_i[2])] = "failover+parent-reserve"
+                        ordered.append(cand_i)
+            else:
+                for _, cand_i, _ in healthy:
+                    bn, _, rm, _ = cand_i
+                    reasons[(bn, rm)] = "failover"
+                    ordered.append(cand_i)
 
     if cooling:
         cooling.sort(key=lambda item: (item[0], item[1]))
@@ -906,10 +967,11 @@ def resolve_candidates_detailed(cfg, requested_model, req_info=None):
         req_info = req_info or {}
         prefix_hash = req_info.get("prefix_hash")
         aff_hit = _lookup_prefix_affinity(prefix_hash) if prefix_hash else None
+        orch_mode = get_orchestration_mode(cfg)
 
         with _state_lock:
             ordered, reasons, sticky_target = _rank_pool_locked(
-                requested_model, strategy, cand_with_meta, req_info, aff_hit
+                requested_model, strategy, cand_with_meta, req_info, aff_hit, orch_mode=orch_mode
             )
         return ordered, requested_model, reasons, sticky_target, None
 
@@ -946,11 +1008,12 @@ def _resolve_and_acquire_first(cfg, requested_model, req_info=None):
     req_info = req_info or {}
     prefix_hash = req_info.get("prefix_hash")
     aff_hit = _lookup_prefix_affinity(prefix_hash) if prefix_hash else None
+    orch_mode = get_orchestration_mode(cfg)
 
     sticky_waited = False
     with _state_lock:
         ordered, reasons, sticky_target = _rank_pool_locked(
-            requested_model, strategy, cand_with_meta, req_info, aff_hit
+            requested_model, strategy, cand_with_meta, req_info, aff_hit, orch_mode=orch_mode
         )
         if sticky_target is not None and STICKY_WAIT_SECONDS > 0:
             st_backend, st_max_conc = sticky_target
@@ -967,7 +1030,7 @@ def _resolve_and_acquire_first(cfg, requested_model, req_info=None):
             if st_failed or _in_flight.get(st_backend, 0) < st_max_conc:
                 sticky_waited = not st_failed
                 ordered, reasons, _ = _rank_pool_locked(
-                    requested_model, strategy, cand_with_meta, req_info, aff_hit
+                    requested_model, strategy, cand_with_meta, req_info, aff_hit, orch_mode=orch_mode
                 )
         if ordered:
             first_b = ordered[0][0]
@@ -1192,6 +1255,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 ema_ttft = m.get("ema_ttft_s")
                 backends_status[bname] = {
                     "type": binfo.get("type", "http"),
+                    "node_role": get_node_role(cfg, bname, binfo),
                     "enabled": enabled,
                     "url": binfo.get("url", ""),
                     "description": binfo.get("description", ""),
@@ -1210,6 +1274,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "uptime_s": round(time.time() - _started_at, 1),
+                    "parent_backend": get_parent_backend(cfg),
+                    "orchestration_mode": get_orchestration_mode(cfg),
                     "backends": backends_status,
                     "roles": roles,
                     "pools": pools,
@@ -1228,6 +1294,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                 stats_backends[bname] = {
                     "enabled": is_enabled(binfo),
                     "type": binfo.get("type", "http"),
+                    "node_role": get_node_role(cfg, bname, binfo),
                     "in_flight": in_flight,
                     "max_concurrency": int(binfo.get("max_concurrency", 1)),
                     "cooldown_remaining": cooldown_remaining,
@@ -1247,6 +1314,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "uptime_s": round(time.time() - _started_at, 1),
+                    "parent_backend": get_parent_backend(cfg),
+                    "orchestration_mode": get_orchestration_mode(cfg),
                     "affinity_sessions": affinity_entries,
                     "backends": stats_backends,
                     "recent": recent,

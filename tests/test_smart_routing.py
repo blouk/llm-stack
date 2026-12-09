@@ -305,6 +305,68 @@ class TestSmartRouting(unittest.TestCase):
             upstream.shutdown()
             upstream.server_close()
 
+    def test_parent_first_and_offload_orchestration_modes(self):
+        cfg = {
+            "default_backend": "local",
+            "orchestration_mode": "parent-first",
+            "backends": {
+                "local": {"url": "http://127.0.0.1:11434", "enabled": True, "node_role": "parent", "max_concurrency": 1},
+                "lou": {"url": "http://127.0.0.1:11435", "enabled": True, "node_role": "child", "max_concurrency": 1},
+            },
+            "roles": {
+                "chat-general": {
+                    "backend": "local", "model": "qwen3:8b-16k",
+                    "options": {"num_ctx": 16384}, "capabilities": ["tools"], "params_b": 8.2, "tier": "agent",
+                },
+                "lou-deep": {
+                    "backend": "lou", "model": "qwen3-coder:30b-16k",
+                    "options": {"num_ctx": 16384}, "capabilities": ["tools", "coder"], "params_b": 30.5, "tier": "deep",
+                },
+            },
+            "pools": {
+                "auto": {"strategy": "smart", "targets": ["chat-general", "lou-deep"]},
+                "auto-code": {"strategy": "fastest", "targets": ["chat-general", "lou-deep"]},
+                "auto-fail": {"strategy": "failover", "targets": ["chat-general", "lou-deep"]},
+            },
+        }
+        router._vram_loaded["local"] = {"qwen3:8b-16k"}
+        router._vram_loaded["lou"] = {"qwen3-coder:30b-16k"}
+
+        # 1. parent-first: trivial prompt stays on parent; deep prompt delegates to child
+        triv = router._inspect_request({"messages": [{"role": "user", "content": "Say hi"}]})
+        c_triv, _, r_triv, _, _ = router.resolve_candidates_detailed(cfg, "auto", req_info=triv)
+        self.assertEqual(c_triv[0][0], "local")
+        self.assertIn("parent", r_triv[("local", "qwen3:8b-16k")])
+
+        deep = router._inspect_request({"messages": [{"role": "user", "content": "Architect a distributed scheduler"}]})
+        c_deep, _, r_deep, _, _ = router.resolve_candidates_detailed(cfg, "auto", req_info=deep)
+        self.assertEqual(c_deep[0][0], "lou")
+        self.assertIn("child-delegate", r_deep[("lou", "qwen3-coder:30b-16k")])
+
+        # 2. offload: shifts even trivial + KV-pinned + fastest/failover requests onto healthy child
+        cfg["orchestration_mode"] = "offload"
+        router._record_prefix_affinity(triv["prefix_hash"], "local", "qwen3:8b-16k")
+        c_off, _, r_off, sticky_off, _ = router.resolve_candidates_detailed(cfg, "auto", req_info=triv)
+        self.assertEqual(c_off[0][0], "lou")
+        self.assertIn("offload:child", r_off[("lou", "qwen3-coder:30b-16k")])
+        self.assertIn("parent-reserve", r_off[("local", "qwen3:8b-16k")])
+        self.assertIsNone(sticky_off)
+
+        c_fast, _, r_fast, _, _ = router.resolve_candidates_detailed(cfg, "auto-code")
+        self.assertEqual(c_fast[0][0], "lou")
+        self.assertIn("offload", r_fast[("lou", "qwen3-coder:30b-16k")])
+
+        c_fail, _, r_fail, _, _ = router.resolve_candidates_detailed(cfg, "auto-fail")
+        self.assertEqual(c_fail[0][0], "lou")
+        self.assertEqual(c_fail[1][0], "local")
+        self.assertIn("parent-reserve", r_fail[("local", "qwen3:8b-16k")])
+
+        # 3. offload fallback: if all children disconnect/cool down, parent seamlessly serves traffic
+        router._mark_unhealthy("lou", cooldown=30.0)
+        c_fb, _, r_fb, _, _ = router.resolve_candidates_detailed(cfg, "auto", req_info=triv)
+        self.assertEqual(c_fb[0][0], "local")
+        self.assertNotIn("parent-reserve", r_fb[("local", "qwen3:8b-16k")])
+
 
 class TestOpenCodeSevenAgentIntegration(unittest.TestCase):
     def test_local_and_hybrid_opencode_wiring(self):
