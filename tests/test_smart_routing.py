@@ -367,6 +367,15 @@ class TestSmartRouting(unittest.TestCase):
         self.assertEqual(c_fb[0][0], "local")
         self.assertNotIn("parent-reserve", r_fb[("local", "qwen3:8b-16k")])
 
+        # 4. offload must still pick healthy cold/slower child over kv-warm parent
+        router._mark_healthy("lou")
+        router._vram_loaded.pop("lou", None)
+        router._record_metric("lou", 200, 18.0, ttft_s=2.0, model="qwen3-coder:30b-16k")
+        router._record_metric("local", 200, 1.0, ttft_s=0.1, model="qwen3:8b-16k")
+        c_cold_child, _, r_cc, _, _ = router.resolve_candidates_detailed(cfg, "auto", req_info=triv)
+        self.assertEqual(c_cold_child[0][0], "lou")
+        self.assertNotIn("kv-hit", r_cc[("local", "qwen3:8b-16k")])
+
 
 class TestOpenCodeSevenAgentIntegration(unittest.TestCase):
     def test_local_and_hybrid_opencode_wiring(self):
@@ -431,6 +440,9 @@ class TestOpenCodeSevenAgentIntegration(unittest.TestCase):
             self.assertEqual(oc_hyb["small_model"], "llm-stack/auto-fast")
             self.assertEqual(oc_hyb["agent"]["explore"]["model"], "llm-stack/auto-explore")
             self.assertEqual(oc_hyb["agent"]["compaction"]["model"], "llm-stack/auto-compaction")
+            # Switching from local to hybrid must clear stale llm-stack overrides on cloud-owned plan/general agents
+            self.assertNotIn("model", oc_hyb["agent"].get("plan", {}))
+            self.assertNotIn("general", oc_hyb["agent"])
 
 
 if __name__ == "__main__":

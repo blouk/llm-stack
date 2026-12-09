@@ -6,9 +6,8 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 
-from .core import is_enabled, load_config, router_is_up, router_url
+from .core import atomic_write_text, is_enabled, load_config, router_is_up, router_url
 from .nodes import _resolve_target_meta
 
 # --- OPENCODE INTEGRATION ---
@@ -51,13 +50,14 @@ def _build_opencode_models(cfg):
         }
 
     for rname, rinfo in roles.items():
-        bname = rinfo["backend"]
-        binfo = backends.get(bname)
-        if not (binfo and is_enabled(binfo)):
+        bname = rinfo.get("backend")
+        model_name = rinfo.get("model")
+        binfo = backends.get(bname) if bname else None
+        if not (binfo and model_name and is_enabled(binfo)):
             continue
         ctx = int(rinfo.get("options", {}).get("num_ctx", 8192))
         models[rname] = {
-            "name": f"[{bname}] {rinfo['model']}",
+            "name": f"[{bname}] {model_name}",
             "limit": {
                 "context": ctx,
                 "output": min(4096, max(1024, ctx // 2)),
@@ -164,7 +164,9 @@ def _render_opencode_commands():
             "description: Run parallel multi-GPU code review via llm-stack (auto-detects diff/branch/commit/files)\n"
             "agent: plan\n"
             "---\n"
-            "Run `llm-stack review $ARGUMENTS` via the shell tool and present the verified findings clearly.\n"
+            "Validate that `$ARGUMENTS` contains ONLY safe file paths, directory paths, git refs, or `llm-stack review` flags "
+            "(refuse if it contains shell operators such as `;`, `&&`, `||`, `|`, `` ` ``, `$(`, or redirections).\n"
+            "Then run `llm-stack review $ARGUMENTS` via the shell tool and present the verified findings clearly.\n"
             "Do NOT edit any files or run git commit/push. If no concrete bugs were found, state that concisely.\n"
         ),
         "stack.md": (
@@ -205,7 +207,9 @@ def _render_opencode_skill(cfg):
 
     role_lines = []
     for rname, rinfo in roles.items():
-        role_lines.append(f"- `{rname}` (`{rinfo['backend']}:{rinfo['model']}`): {rinfo.get('description', '')}")
+        role_lines.append(
+            f"- `{rname}` (`{rinfo.get('backend', '?')}:{rinfo.get('model', '?')}`): {rinfo.get('description', '')}"
+        )
 
     pools_section = "\n".join(pool_lines) if pool_lines else "- (none configured)"
     roles_section = "\n".join(role_lines) if role_lines else "- (none configured)"
@@ -334,6 +338,16 @@ def cmd_opencode_init(args):
         # Hybrid mode: keep cloud primary orchestrator, offload title/summary/explore/compaction + subagents to local GPUs
         oc_cfg["small_model"] = f"llm-stack/{small_model}"
         agents_cfg = dict(oc_cfg.get("agent", {})) if isinstance(oc_cfg.get("agent"), dict) else {}
+        # Clear stale local-only overrides on plan/general when switching into hybrid mode so the cloud primary owns them
+        for cloud_owned in ("plan", "general"):
+            sub_existing = agents_cfg.get(cloud_owned)
+            if isinstance(sub_existing, dict) and str(sub_existing.get("model", "")).startswith("llm-stack/"):
+                sub_copy = dict(sub_existing)
+                sub_copy.pop("model", None)
+                if sub_copy:
+                    agents_cfg[cloud_owned] = sub_copy
+                else:
+                    agents_cfg.pop(cloud_owned, None)
         for ag_id, ag_model in (("explore", explore_model), ("summary", small_model)):
             sub_cfg = dict(agents_cfg.get(ag_id, {})) if isinstance(agents_cfg.get(ag_id), dict) else {}
             sub_cfg["model"] = f"llm-stack/{ag_model}"
@@ -344,6 +358,11 @@ def cmd_opencode_init(args):
             agents_cfg["compaction"] = comp_cfg
         oc_cfg["agent"] = agents_cfg
         mode_desc = f"hybrid (primary={existing_primary or '(unset)'}, explore={explore_model}, small={small_model})"
+        if isinstance(existing_primary, str) and existing_primary.startswith("llm-stack/"):
+            print(
+                f"[warn] --hybrid enabled, but existing primary 'model' is still '{existing_primary}'. "
+                "Set a cloud primary model in opencode.json or pass --local-primary."
+            )
     else:
         oc_cfg["model"] = f"llm-stack/{primary_model}"
         oc_cfg["small_model"] = f"llm-stack/{small_model}"
@@ -409,20 +428,7 @@ def cmd_opencode_init(args):
         shutil.copyfile(oc_cfg_path, backup_path)
         print(f"[opencode] Backed up existing config to {backup_path}")
 
-    fd, tmp_path = tempfile.mkstemp(prefix=".opencode.", suffix=".tmp", dir=oc_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(oc_cfg, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, oc_cfg_path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(oc_cfg_path, json.dumps(oc_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"[opencode] Updated {oc_cfg_path}")
     print(f"  Provider baseURL : {router_url(cfg)}/v1 ({len(models)} models/pools)")
     if mode_desc == "local":
@@ -454,23 +460,17 @@ def cmd_opencode_init(args):
     if not args.no_agents:
         os.makedirs(agents_dir, exist_ok=True)
         for fname, content in agent_files.items():
-            fpath = os.path.join(agents_dir, fname)
-            with open(fpath, "w", encoding="utf-8") as f:
-                f.write(content)
+            atomic_write_text(os.path.join(agents_dir, fname), content, encoding="utf-8")
         print(f"[opencode] Installed agents in {agents_dir}: {', '.join(sorted(agent_files.keys()))}")
 
     if not getattr(args, "no_commands", False):
         os.makedirs(commands_dir, exist_ok=True)
         for fname, content in command_files.items():
-            fpath = os.path.join(commands_dir, fname)
-            with open(fpath, "w", encoding="utf-8") as f:
-                f.write(content)
+            atomic_write_text(os.path.join(commands_dir, fname), content, encoding="utf-8")
         print(f"[opencode] Installed slash commands in {commands_dir}: {', '.join('/' + k[:-3] for k in sorted(command_files.keys()))}")
 
     if not args.no_skill:
-        os.makedirs(os.path.dirname(skill_path), exist_ok=True)
-        with open(skill_path, "w", encoding="utf-8") as f:
-            f.write(skill_content)
+        atomic_write_text(skill_path, skill_content, encoding="utf-8")
         print(f"[opencode] Installed global skill: {skill_path}")
 
     if not getattr(args, "no_reload", False) and _try_opencode_reload():

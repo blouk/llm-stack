@@ -1,6 +1,7 @@
 """Lifecycle, node/role/pool management, model ctx sync, stats, and logs."""
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import glob
 import json
 import os
@@ -9,6 +10,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 import urllib.parse
 
 from .core import (
@@ -32,20 +34,22 @@ from .core import (
     http_post_json,
     is_enabled,
     load_config,
+    pid_alive,
     router_is_up,
     router_url,
     save_config,
+    split_model_tag,
     stop_pidfile,
     wait_http,
 )
 
 
-def _stop_matching_procs(label, argv_predicate):
-    """Safely locate and SIGTERM matching processes via /proc/<pid>/cmdline without broad pkill -f."""
+def _stop_matching_procs(label, argv_predicate, pass_pid=False):
+    """Safely locate, SIGTERM, and wait for matching processes via /proc/<pid>/cmdline."""
     if not os.path.isdir("/proc"):
         return False
     my_pid = os.getpid()
-    stopped = False
+    targets = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
@@ -60,13 +64,33 @@ def _stop_matching_procs(label, argv_predicate):
         parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
         if not parts:
             continue
-        if argv_predicate(parts):
-            try:
-                os.kill(pid, signal.SIGTERM)
-                stopped = True
-                print(f"[{label}] Stopped fallback process (PID {pid})")
-            except OSError:
-                pass
+        matched = argv_predicate(pid, parts) if pass_pid else argv_predicate(parts)
+        if matched:
+            targets.append(pid)
+
+    stopped = False
+    signaled = []
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            signaled.append(pid)
+            stopped = True
+            print(f"[{label}] Stopped fallback process (PID {pid})")
+        except OSError:
+            pass
+
+    if signaled:
+        deadline = time.monotonic() + 2.0
+        while signaled and time.monotonic() < deadline:
+            signaled = [p for p in signaled if pid_alive(p)]
+            if signaled:
+                time.sleep(0.1)
+        for pid in signaled:
+            if pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
     return stopped
 
 def start_backend(name, binfo):
@@ -95,21 +119,28 @@ def start_backend(name, binfo):
         ):
             env.setdefault(k, v)
         log_path = os.path.join(LOG_DIR, f"ollama-{name}.log")
-        with open(log_path, "ab") as lf:
-            proc = subprocess.Popen(
-                [OLLAMA_BIN, "serve"],
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=True,
-            )
+        try:
+            with open(log_path, "ab") as lf:
+                proc = subprocess.Popen(
+                    [OLLAMA_BIN, "serve"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            print(f"[{name}] ERROR: failed to launch local Ollama ({OLLAMA_BIN}): {exc}")
+            return False
         with open(os.path.join(RUN_DIR, f"ollama-{name}.pid"), "w", encoding="utf-8") as pf:
             pf.write(str(proc.pid))
-        if wait_http(f"{url}/api/version", max_tries=30):
+        if wait_http(f"{url}/api/version", max_tries=30, proc=proc):
             print(f"[{name}] OK -> {url}")
             return True
-        print(f"[{name}] ERROR: local Ollama did not respond (see {log_path})")
+        if proc.poll() is not None:
+            print(f"[{name}] ERROR: local Ollama exited immediately (code {proc.returncode}; see {log_path})")
+        else:
+            print(f"[{name}] ERROR: local Ollama did not respond (see {log_path})")
         return False
 
     if btype == "ssh":
@@ -161,8 +192,9 @@ def stop_backend(name, binfo):
     if btype == "local":
         stop_pidfile(name, f"ollama-{name}.pid")
     elif btype == "ssh":
-        stopped = stop_pidfile(name, f"tunnel-{name}.pid")
-        if not stopped and binfo.get("local_port"):
+        stop_pidfile(name, f"tunnel-{name}.pid")
+        # Always sweep for any orphaned ssh/autossh processes sharing this exact port-forward spec
+        if binfo.get("local_port"):
             forward_spec = f"127.0.0.1:{int(binfo['local_port'])}:127.0.0.1:{int(binfo.get('remote_port', 11434))}"
             _stop_matching_procs(
                 name,
@@ -195,6 +227,28 @@ def start_router(cfg):
     return False
 
 
+def _start_enabled_backends(cfg):
+    """Start enabled backends concurrently so offline SSH nodes never delay local/router startup."""
+    enabled_items = [
+        (name, binfo)
+        for name, binfo in (cfg.get("backends") or {}).items()
+        if is_enabled(binfo)
+    ]
+    if not enabled_items:
+        return
+    if len(enabled_items) == 1:
+        name, binfo = enabled_items[0]
+        start_backend(name, binfo)
+        return
+    with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
+        futs = [pool.submit(start_backend, name, binfo) for name, binfo in enabled_items]
+        for fut in as_completed(futs):
+            try:
+                fut.result()
+            except Exception as exc:
+                print(f"[start] Backend startup error: {exc}")
+
+
 def ensure_router_running(cfg=None, quiet=False):
     """Ensure the unified router (and enabled backends) are running, auto-starting if down."""
     if cfg is None:
@@ -204,17 +258,13 @@ def ensure_router_running(cfg=None, quiet=False):
         return True
     if not quiet:
         print(f"[auto-start] Router not running at {rurl}; starting llm-stack...")
-    for name, binfo in cfg.get("backends", {}).items():
-        if is_enabled(binfo):
-            start_backend(name, binfo)
+    _start_enabled_backends(cfg)
     return start_router(cfg)
 
 
 def cmd_start():
     cfg = load_config()
-    for name, binfo in cfg.get("backends", {}).items():
-        if is_enabled(binfo):
-            start_backend(name, binfo)
+    _start_enabled_backends(cfg)
     start_router(cfg)
     print()
     cmd_status()
@@ -223,18 +273,35 @@ def cmd_start():
 def cmd_stop():
     cfg = load_config()
     if not stop_pidfile("router", "router.pid"):
-        router_script = os.path.abspath(os.path.join(STACK_DIR, "router.py"))
+        router_script = os.path.realpath(os.path.join(STACK_DIR, "router.py"))
 
-        def _is_router_proc(argv):
+        def _is_router_proc(pid, argv):
             exe = os.path.basename(argv[0]).lower()
             if not exe.startswith("python"):
                 return False
-            for tok in argv[1:]:
-                if not tok.startswith("-"):
-                    return os.path.abspath(tok) == router_script
+            idx = 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok in ("-c", "-m"):
+                    return False
+                if tok in ("-W", "-X", "--check-hash-based-pycs"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                if os.path.isabs(tok):
+                    cand = os.path.realpath(tok)
+                else:
+                    try:
+                        proc_cwd = os.readlink(f"/proc/{pid}/cwd")
+                        cand = os.path.realpath(os.path.join(proc_cwd, tok))
+                    except OSError:
+                        cand = os.path.realpath(tok)
+                return cand == router_script
             return False
 
-        _stop_matching_procs("router", _is_router_proc)
+        _stop_matching_procs("router", _is_router_proc, pass_pid=True)
     for name, binfo in cfg.get("backends", {}).items():
         stop_backend(name, binfo)
     for path in glob.glob(os.path.join(RUN_DIR, "tunnel-*.pid")):
@@ -303,10 +370,28 @@ def cmd_status():
     ordered_nodes = _ordered_backends_parent_first(cfg)
     child_names = [n for n, _, r in ordered_nodes if r == "child"]
 
+    # Probe enabled backends concurrently so offline SSH nodes do not delay status output
+    enabled_nodes = [(n, b) for n, b, _ in ordered_nodes if is_enabled(b) and b.get("url")]
+    probed = {}
+    if enabled_nodes:
+        def _probe_status(bname, burl):
+            tags = http_get_json(f"{burl}/api/tags")
+            ps = http_get_json(f"{burl}/api/ps") if tags is not None else None
+            return bname, tags, ps
+
+        with ThreadPoolExecutor(max_workers=len(enabled_nodes)) as pool:
+            futs = [pool.submit(_probe_status, n, b["url"].rstrip("/")) for n, b in enabled_nodes]
+            for fut in as_completed(futs):
+                try:
+                    bn, tags, ps = fut.result()
+                    probed[bn] = (tags, ps)
+                except Exception:
+                    pass
+
     for name, binfo, nrole in ordered_nodes:
         enabled = is_enabled(binfo)
         btype = binfo.get("type", "http")
-        url = binfo["url"]
+        url = binfo.get("url", "-")
         desc = binfo.get("description", "")
         if nrole == "parent":
             prefix = ""
@@ -321,8 +406,7 @@ def cmd_status():
             print("  (disabled)")
             continue
 
-        tags = http_get_json(f"{url}/api/tags")
-        ps = http_get_json(f"{url}/api/ps") if tags is not None else None
+        tags, ps = probed.get(name, (None, None))
         up_lbl = "UP" if tags is not None else "DOWN"
         print(f"{prefix}--- {name} [{nrole} | {btype} | {up_lbl}] ({url}) ---")
         if desc:
@@ -348,11 +432,12 @@ def cmd_status():
     print(f"\n--- Available roles on {rurl} ---")
     backends = cfg.get("backends", {})
     for rname, rinfo in cfg.get("roles", {}).items():
-        bname = rinfo["backend"]
+        bname = rinfo.get("backend", "?")
+        model_name = rinfo.get("model", "?")
         b_ok = bname in backends and is_enabled(backends[bname])
         flag = "" if b_ok else " [BACKEND DISABLED]"
         ctx = rinfo.get("options", {}).get("num_ctx", "-")
-        print(f"  {rname:15s} -> {bname:10s} : {rinfo['model']} (ctx={ctx}){flag}")
+        print(f"  {rname:15s} -> {bname:10s} : {model_name} (ctx={ctx}){flag}")
 
     pools = cfg.get("pools", {})
     if pools:
@@ -374,12 +459,23 @@ def cmd_node_list():
     print("-" * 105)
     ordered_nodes = _ordered_backends_parent_first(cfg)
     child_names = [n for n, _, r in ordered_nodes if r == "child"]
+    enabled_nodes = [(n, b) for n, b, _ in ordered_nodes if is_enabled(b) and b.get("url")]
+    probed_tags = {}
+    if enabled_nodes:
+        with ThreadPoolExecutor(max_workers=len(enabled_nodes)) as pool:
+            futs = {pool.submit(http_get_json, f"{b['url'].rstrip('/')}/api/tags"): n for n, b in enabled_nodes}
+            for fut in as_completed(futs):
+                bn = futs[fut]
+                try:
+                    probed_tags[bn] = fut.result()
+                except Exception:
+                    probed_tags[bn] = None
     for name, binfo, nrole in ordered_nodes:
         enabled = is_enabled(binfo)
         btype = binfo.get("type", "http")
-        url = binfo["url"]
+        url = binfo.get("url", "-")
         if enabled:
-            tags = http_get_json(f"{url}/api/tags")
+            tags = probed_tags.get(name)
             online = f"UP({len(tags.get('models', []))})" if tags is not None else "DOWN"
         else:
             online = "-"
@@ -417,6 +513,14 @@ def cmd_node_add(args):
         if args.ssh.strip().startswith("-"):
             print(f"Error: invalid SSH host '{args.ssh}' (must not start with '-').")
             sys.exit(1)
+        for port_lbl, port_val in (
+            ("--local-port", args.local_port),
+            ("--remote-port", args.remote_port),
+            ("--ssh-port", args.ssh_port),
+        ):
+            if port_val is not None and not (1 <= int(port_val) <= 65535):
+                print(f"Error: invalid {port_lbl} '{port_val}' (must be 1..65535).")
+                sys.exit(1)
         local_port = args.local_port or find_free_local_port(cfg)
         entry = {
             "type": "ssh",
@@ -447,7 +551,7 @@ def cmd_node_add(args):
     save_config(cfg)
     print(f"Node '{name}' added to {CONFIG_PATH} -> {entry['url']}")
 
-    if router_is_up(router_url(cfg)) or args.connect:
+    if router_is_up(router_url(cfg)) or args.connect or getattr(args, "auto", False):
         ok = start_backend(name, entry)
         if ok:
             tags = http_get_json(f"{entry['url']}/api/tags")
@@ -471,7 +575,8 @@ def cmd_node_remove(args):
     if name not in backends:
         print(f"Error: node '{name}' not found.")
         sys.exit(1)
-    if (name == "local" or get_node_role(cfg, name, backends[name]) == "parent") and not args.force:
+    was_parent = get_node_role(cfg, name, backends[name]) == "parent"
+    if (name == "local" or was_parent) and not args.force:
         print(f"Error: '{name}' is the orchestrating parent node. Use 'llm-stack node disable {name}' or pass --force.")
         sys.exit(1)
 
@@ -489,8 +594,11 @@ def cmd_node_remove(args):
 
     pruned_pools = _prune_pool_targets(cfg, removed_roles=removed_roles, removed_backend=name)
 
-    if cfg.get("default_backend") == name and backends:
-        cfg["default_backend"] = next(iter(backends.keys()))
+    if (cfg.get("default_backend") == name or was_parent) and backends:
+        new_parent = next(iter(backends.keys()))
+        cfg["default_backend"] = new_parent
+        if isinstance(backends[new_parent], dict):
+            backends[new_parent]["node_role"] = "parent"
 
     save_config(cfg)
     print(f"Node '{name}' removed from {CONFIG_PATH}.")
@@ -529,11 +637,12 @@ def cmd_role_list():
     print(f"{'ROLE':16s} {'NODE':12s} {'STATE':10s} {'CTX':7s} {'MODEL'}")
     print("-" * 85)
     for rname, rinfo in cfg.get("roles", {}).items():
-        bname = rinfo["backend"]
+        bname = rinfo.get("backend", "?")
+        model_name = rinfo.get("model", "?")
         binfo = backends.get(bname)
         state = "enabled" if (binfo and is_enabled(binfo)) else "disabled"
         ctx = str(rinfo.get("options", {}).get("num_ctx", "-"))
-        print(f"{rname:16s} {bname:12s} {state:10s} {ctx:7s} {rinfo['model']}")
+        print(f"{rname:16s} {bname:12s} {state:10s} {ctx:7s} {model_name}")
 
 
 def _prune_pool_targets(cfg, removed_roles=(), removed_backend=None):
@@ -568,6 +677,10 @@ def cmd_role_add(args):
         sys.exit(1)
     if bname not in cfg.get("backends", {}):
         print(f"Error: unknown node '{bname}'. Configured nodes: {', '.join(cfg.get('backends', {}).keys())}")
+        sys.exit(1)
+
+    if args.ctx is not None and args.ctx <= 0:
+        print(f"Error: --ctx must be a positive integer (got {args.ctx}).")
         sys.exit(1)
 
     entry = {
@@ -743,7 +856,7 @@ def cmd_model_sync_ctx(args):
     cfg = load_config()
     backends = cfg.get("backends", {})
     roles = cfg.get("roles", {})
-    target_roles = [args.role] if args.role else list(roles.keys())
+    target_roles = [args.role.lower()] if args.role else list(roles.keys())
 
     created = 0
     updated_cfg = False
@@ -753,8 +866,8 @@ def cmd_model_sync_ctx(args):
             print(f"[skip] Unknown role '{rname}'")
             continue
         rinfo = roles[rname]
-        bname = rinfo["backend"]
-        binfo = backends.get(bname)
+        bname = rinfo.get("backend")
+        binfo = backends.get(bname) if bname else None
         if not binfo or not is_enabled(binfo):
             print(f"[skip] {rname}: backend '{bname}' disabled or missing")
             continue
@@ -764,7 +877,10 @@ def cmd_model_sync_ctx(args):
             print(f"[skip] {rname}: no options.num_ctx configured")
             continue
         ctx = int(ctx)
-        base_model = rinfo["model"]
+        base_model = rinfo.get("model")
+        if not base_model:
+            print(f"[skip] {rname}: no model configured")
+            continue
         burl = binfo["url"].rstrip("/")
         if bname in offline_backends:
             print(f"[skip] {rname} ({bname}:{base_model}): backend offline")
@@ -784,6 +900,25 @@ def cmd_model_sync_ctx(args):
             continue
 
         new_name = _baked_ctx_model_name(base_model, ctx)
+        if new_name == base_model:
+            repo, tag = split_model_tag(base_model)
+            suffix = f"{ctx // 1024}k" if ctx % 1024 == 0 else str(ctx)
+            new_name = f"{repo}:{tag or 'latest'}-ctx{suffix}"
+
+        # Reuse an already-baked target variant if it exists with the requested num_ctx
+        try:
+            existing_show, _, _ = http_post_json(f"{burl}/api/show", {"name": new_name}, timeout=5.0)
+            if _parse_baked_num_ctx(existing_show) == ctx:
+                print(f"[ok]   {rname:16s} -> {bname}:{new_name} already exists with num_ctx={ctx}")
+                if args.update_config and not args.dry_run and rinfo.get("model") != new_name:
+                    rinfo["model"] = new_name
+                    updated_cfg = True
+                elif args.update_config and args.dry_run:
+                    print(f"[dry-run] Would update role '{rname}'.model -> '{new_name}'")
+                continue
+        except Exception:
+            pass
+
         if args.dry_run:
             print(f"[dry-run] Would create {bname}:{new_name} from {base_model} with parameters={opts}")
             if args.update_config:
@@ -792,11 +927,13 @@ def cmd_model_sync_ctx(args):
 
         print(f"[create] {rname:16s}: creating {bname}:{new_name} from {base_model} (num_ctx={ctx})...", flush=True)
         try:
-            http_post_json(
+            create_resp, _, _ = http_post_json(
                 f"{burl}/api/create",
                 {"model": new_name, "from": base_model, "parameters": opts, "stream": False},
                 timeout=120.0,
             )
+            if isinstance(create_resp, dict) and create_resp.get("error"):
+                raise RuntimeError(create_resp["error"])
             created += 1
             print(f"  [OK] Created {bname}:{new_name}")
             if args.update_config:
@@ -832,7 +969,7 @@ def _probe_ollama_env(binfo):
             return None
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
         if binfo.get("ssh_port"):
-            cmd += ["-p", str(binfo["ssh_port"])]
+            cmd += ["-p", str(int(binfo["ssh_port"]))]
         cmd += ["--", ssh_host, probe_sh]
     else:
         return None
@@ -918,15 +1055,6 @@ def cmd_doctor(fix=False):
                 print("         Tip: restart local Ollama via 'llm-stack restart' (or add a systemd drop-in if managed by systemd).")
 
     if needs_systemd_tip:
-        dropin_script = (
-            "sudo mkdir -p /etc/systemd/system/ollama.service.d && "
-            "printf '[Service]\\nEnvironment=OLLAMA_FLASH_ATTENTION=1\\n"
-            "Environment=OLLAMA_KV_CACHE_TYPE=q8_0\\n"
-            "Environment=OLLAMA_KEEP_ALIVE=30m\\n"
-            "Environment=OLLAMA_MAX_LOADED_MODELS=1\\n' "
-            "| sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf >/dev/null && "
-            "sudo systemctl daemon-reload && sudo systemctl restart ollama"
-        )
         if fix:
             print("\n--- Applying Ollama systemd drop-ins via interactive SSH ---")
             for bname, binfo in needs_systemd_tip:
@@ -934,9 +1062,19 @@ def cmd_doctor(fix=False):
                 if shost.startswith("-"):
                     print(f"[{bname}] SKIPPED: invalid ssh_host '{shost}'.")
                     continue
+                max_models = 1 if binfo.get("vram_constrained", True) is not False else max(2, int(binfo.get("max_concurrency", 2)))
+                dropin_script = (
+                    "sudo mkdir -p /etc/systemd/system/ollama.service.d && "
+                    "printf '[Service]\\nEnvironment=OLLAMA_FLASH_ATTENTION=1\\n"
+                    "Environment=OLLAMA_KV_CACHE_TYPE=q8_0\\n"
+                    "Environment=OLLAMA_KEEP_ALIVE=30m\\n"
+                    f"Environment=OLLAMA_MAX_LOADED_MODELS={max_models}\\n' "
+                    "| sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf >/dev/null && "
+                    "sudo systemctl daemon-reload && sudo systemctl restart ollama"
+                )
                 cmd = ["ssh", "-t"]
                 if binfo.get("ssh_port"):
-                    cmd += ["-p", str(binfo["ssh_port"])]
+                    cmd += ["-p", str(int(binfo["ssh_port"]))]
                 cmd += ["--", shost, dropin_script]
                 print(f"\n[{bname}] Configuring {shost} (you may be prompted for sudo password)...")
                 proc = subprocess.run(cmd)
@@ -951,9 +1089,10 @@ def cmd_doctor(fix=False):
     print("\n--- Role Baked num_ctx Audit (/v1 OpenCode Safety) ---")
     unbaked = 0
     for rname, rinfo in cfg.get("roles", {}).items():
-        bname = rinfo["backend"]
-        binfo = cfg.get("backends", {}).get(bname)
-        if not binfo or not is_enabled(binfo):
+        bname = rinfo.get("backend")
+        model_name = rinfo.get("model")
+        binfo = cfg.get("backends", {}).get(bname) if bname else None
+        if not binfo or not model_name or not is_enabled(binfo):
             continue
         target_ctx = (rinfo.get("options") or {}).get("num_ctx")
         if not target_ctx:
@@ -962,16 +1101,20 @@ def cmd_doctor(fix=False):
             print(f"  [skip] {rname:16s} ({bname} offline)")
             continue
         try:
-            show, _, _ = http_post_json(f"{binfo['url'].rstrip('/')}/api/show", {"name": rinfo["model"]}, timeout=3.0)
+            show, _, _ = http_post_json(f"{binfo['url'].rstrip('/')}/api/show", {"name": model_name}, timeout=3.0)
             baked = _parse_baked_num_ctx(show)
-        except Exception:
-            print(f"  [skip] {rname:16s} ({bname} unreachable)")
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code == 404:
+                print(f"  [WARN] {rname:16s} {bname}:{model_name} (model not installed on {bname})")
+            else:
+                print(f"  [skip] {rname:16s} ({bname} unreachable)")
             continue
         if baked == int(target_ctx):
-            print(f"  [OK]   {rname:16s} {bname}:{rinfo['model']} (baked num_ctx={baked})")
+            print(f"  [OK]   {rname:16s} {bname}:{model_name} (baked num_ctx={baked})")
         else:
             unbaked += 1
-            print(f"  [WARN] {rname:16s} {bname}:{rinfo['model']} (baked={baked or 'default'}, expected={target_ctx})")
+            print(f"  [WARN] {rname:16s} {bname}:{model_name} (baked={baked or 'default'}, expected={target_ctx})")
     if unbaked:
         print(f"  Tip: run 'llm-stack model sync-ctx --update-config' to bake {unbaked} role(s).")
 

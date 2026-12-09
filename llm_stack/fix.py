@@ -12,6 +12,7 @@ import time
 
 from .core import (
     RUN_DIR,
+    atomic_write_text,
     get_node_role,
     get_orchestration_mode,
     get_parent_backend,
@@ -130,11 +131,15 @@ def _match_and_replace_lines(original, search, replace):
                 elif not search_base:
                     adjusted = orig_base + line
                 else:
-                    # Dedented relative to search_base: reduce orig_base proportionally when space-indented
+                    # Dedented relative to search_base: shift only when indentation style matches cleanly
                     cur_ind = _leading_indent(line)
-                    dedent_by = max(0, len(search_base) - len(cur_ind))
-                    new_ind = orig_base[:-dedent_by] if dedent_by and dedent_by <= len(orig_base) else ""
-                    adjusted = new_ind + line.lstrip(" \t")
+                    if not search_base.startswith(cur_ind):
+                        return None, 0
+                    dedent_suffix = search_base[len(cur_ind) :]
+                    if not orig_base.endswith(dedent_suffix):
+                        return None, 0
+                    new_ind = orig_base[: len(orig_base) - len(dedent_suffix)]
+                    adjusted = new_ind + line[len(cur_ind) :]
                 rep_lines.append(adjusted + nl)
         return "".join(orig_lines[:i] + rep_lines + orig_lines[i + n :]), 1
 
@@ -212,13 +217,20 @@ def _token_matches_file(line, rel_display, basename, extra_tokens=()):
     return False
 
 
+_SEVERITY_HEADING_RE = re.compile(
+    r"^#{1,6}\s+(?:critical|important|suggestions?|summary|findings|overview|code\s+review|review\s+summary)\b",
+    re.IGNORECASE,
+)
+_FILE_EXT_IN_HEADING_RE = re.compile(r"(?:/|\.[a-z0-9_+-]{1,8}\b)", re.IGNORECASE)
+
+
 def _extract_file_guidance(guidance_body, rel_display, basename, extra_tokens=()):
     """
     Extract only the review sections/bullets that specifically target (rel_display / basename),
     preventing cross-file bleed when fixing from a multi-file review report.
     """
     lines = guidance_body.splitlines()
-    blocks = []  # list of (heading, item_header, item_lines)
+    blocks = []  # list of (heading, file_heading, item_header, item_lines)
     current_heading = ""
     current_file_heading = ""
     i = 0
@@ -227,8 +239,9 @@ def _extract_file_guidance(guidance_body, rel_display, basename, extra_tokens=()
         stripped = line.strip()
 
         if stripped.startswith("#"):
-            # Track whether this heading is a severity heading or a file heading
-            if re.search(r"\b(critical|important|suggestion|summary|review)\b", stripped, re.IGNORECASE):
+            # Track whether this heading is a severity/section heading or a file heading
+            # (never mistake filenames like `### llm_stack/review.py` for a severity heading)
+            if _SEVERITY_HEADING_RE.match(stripped) and not _FILE_EXT_IN_HEADING_RE.search(stripped):
                 current_heading = stripped
                 current_file_heading = ""
             else:
@@ -257,6 +270,20 @@ def _extract_file_guidance(guidance_body, rel_display, basename, extra_tokens=()
                 item_lines.append(nxt)
                 i += 1
             blocks.append((current_heading, current_file_heading, item_header, item_lines))
+            continue
+
+        # Also capture prose paragraphs directly under an explicit file heading (e.g. `### router.py`)
+        if stripped and current_file_heading:
+            para_lines = [line]
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                nxt_s = nxt.strip()
+                if not nxt_s or nxt_s.startswith("#") or re.match(r"^([-*]|\d+\.)\s+", nxt_s):
+                    break
+                para_lines.append(nxt)
+                i += 1
+            blocks.append((current_heading, current_file_heading, stripped, para_lines))
             continue
 
         i += 1
@@ -418,24 +445,30 @@ def cmd_fix(args):
 
     guidance = "\n\n".join(p.strip() for p in guidance_parts if p.strip())
 
-    # Pick fixer model (explicit --role, or fastest/best online coding role)
+    # Pick ordered fixer candidates (explicit --role, or topology-aware online coder with automatic failover)
     if args.role:
-        fixer_target = args.role
+        rinfo = (cfg.get("roles") or {}).get(args.role) or {}
+        role_ctx = int((rinfo.get("options") or {}).get("num_ctx", 16384))
+        fixer_candidates = [{"target": args.role, "node": rinfo.get("backend", "?"), "ctx": role_ctx}]
     else:
         reviewers = _discover_reviewers(cfg, deep=args.deep)
         if not reviewers:
             print("Error: no reachable machine available.")
             sys.exit(1)
-        # In parent-first mode prefer parent coder; in offload mode prefer a healthy child worker
+        # In parent-first mode prefer parent coder with children as failover; in offload mode prefer children with parent as failover
         parent_b = get_parent_backend(cfg)
         if get_orchestration_mode(cfg) == "offload":
-            preferred = next(
-                (r for r in reviewers if get_node_role(cfg, r["node"]) == "child"),
-                reviewers[0],
+            fixer_candidates = sorted(
+                reviewers,
+                key=lambda r: (0 if get_node_role(cfg, r["node"]) == "child" else 1),
             )
         else:
-            preferred = next((r for r in reviewers if r["node"] == parent_b), reviewers[0])
-        fixer_target = preferred["target"]
+            fixer_candidates = sorted(
+                reviewers,
+                key=lambda r: (0 if r["node"] == parent_b else 1),
+            )
+    fixer_target = fixer_candidates[0]["target"]
+    fixer_ctx = int(fixer_candidates[0].get("ctx", 8192))
 
     print(f"=== SAFE FIX MODE (model: {fixer_target}) ===")
     if args.dry_run:
@@ -499,12 +532,23 @@ def cmd_fix(args):
                 print(f"\n[skip] {rel_display} (no review findings targeting this file)")
                 continue
 
-        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-            original = f.read()
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                original = f.read()
+        except UnicodeDecodeError:
+            print(f"\n[skip] {rel_display} is not valid UTF-8 (skipped to avoid encoding corruption).")
+            continue
 
         if len(original) > args.max_chars:
             print(f"\n[skip] {rel_display} is too large ({len(original)} chars > --max-chars {args.max_chars}).")
             continue
+
+        safe_ctx_chars = int(max(2048, fixer_ctx - 2500) * 3.0)
+        if len(original) + len(file_guidance) > safe_ctx_chars:
+            print(
+                f"  [warn] {rel_display} + guidance ({len(original) + len(file_guidance)} chars) may exceed "
+                f"'{fixer_target}' num_ctx={fixer_ctx} (~{safe_ctx_chars} chars); consider --role with >=16k context."
+            )
 
         print(f"\n--- Generating fixes for {rel_display} ({len(original.splitlines())} lines) ---", flush=True)
         user_prompt = (
@@ -527,20 +571,40 @@ def cmd_fix(args):
         raw_reply = ""
         for attempt in (1, 2):
             t0 = time.time()
-            try:
-                body, backend, model = http_post_json(
-                    f"{rurl}/api/chat",
-                    {
-                        "model": fixer_target,
-                        "messages": messages,
-                        "options": fix_opts,
-                        "think": False,
-                        "stream": False,
-                    },
-                    timeout=420.0,
-                )
-            except Exception as exc:
-                print(f"  [ERR] Model call failed: {exc}")
+            body = None
+            backend = "?"
+            model = "?"
+            last_exc = None
+            for c_idx, cand in enumerate(list(fixer_candidates)):
+                try:
+                    body, backend, model = http_post_json(
+                        f"{rurl}/api/chat",
+                        {
+                            "model": cand["target"],
+                            "messages": messages,
+                            "options": fix_opts,
+                            "think": False,
+                            "stream": False,
+                        },
+                        timeout=420.0,
+                    )
+                    if c_idx > 0:
+                        # Promote working failover candidate for subsequent files/attempts
+                        fixer_candidates = fixer_candidates[c_idx:] + fixer_candidates[:c_idx]
+                        fixer_target = fixer_candidates[0]["target"]
+                        fixer_ctx = int(fixer_candidates[0].get("ctx", 8192))
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if c_idx + 1 < len(fixer_candidates):
+                        nxt = fixer_candidates[c_idx + 1]
+                        print(
+                            f"  [warn] Fixer '{cand['target']}' failed ({exc}); "
+                            f"failing over to '{nxt['target']}'...",
+                            flush=True,
+                        )
+            if body is None:
+                print(f"  [ERR] Model call failed: {last_exc}")
                 break
 
             wall = time.time() - t0
@@ -650,14 +714,15 @@ def cmd_fix(args):
                     should_apply = False
 
         if should_apply:
-            with open(fpath, "w", encoding="utf-8") as f:
-                f.write(updated)
+            atomic_write_text(fpath, updated, encoding="utf-8")
             print(f"  [applied] Updated {rel_display}")
         else:
             print(f"  [skipped] Left {rel_display} unchanged")
 
-    if args.patch and all_patches:
-        with open(args.patch, "w", encoding="utf-8") as f:
-            f.write("".join(all_patches))
-        print(f"\n[patch] Saved unified diff to {args.patch} (apply with: git apply {args.patch})")
+    if args.patch:
+        if all_patches:
+            atomic_write_text(args.patch, "".join(all_patches), encoding="utf-8")
+            print(f"\n[patch] Saved unified diff to {args.patch} (apply with: git apply {args.patch})")
+        else:
+            print(f"\n[patch] No applicable edits generated; '{args.patch}' was not written.")
 

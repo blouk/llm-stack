@@ -5,11 +5,12 @@ import io
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import socket
+import stat
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -49,23 +50,37 @@ def load_config():
         return json.load(f)
 
 
-def save_config(cfg):
-    cfg_dir = os.path.dirname(os.path.abspath(CONFIG_PATH)) or "."
-    os.makedirs(cfg_dir, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=cfg_dir)
+def atomic_write_text(path, content, encoding="utf-8", default_mode=None):
+    """Atomically write text to path, preserving existing file permissions when overwriting."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    orig_mode = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+        orig_mode = stat.S_IMODE(os.stat(abs_path).st_mode)
+    except OSError:
+        pass
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(abs_path)}.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as f:
+            f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, CONFIG_PATH)
+        target_mode = orig_mode if orig_mode is not None else default_mode
+        if target_mode is not None:
+            os.chmod(tmp_path, target_mode)
+        os.replace(tmp_path, abs_path)
     except Exception:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
         raise
+
+
+def save_config(cfg):
+    payload = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_text(CONFIG_PATH, payload, encoding="utf-8")
 
 
 def split_model_tag(name):
@@ -191,9 +206,25 @@ def get_orchestration_mode(cfg):
     return mode if mode in VALID_ORCHESTRATION_MODES else "parent-first"
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _is_loopback_url(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in _LOOPBACK_HOSTS
+
+
+def _urlopen(req_or_url, timeout=2.5):
+    url = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else req_or_url
+    if _is_loopback_url(url):
+        return _NO_PROXY_OPENER.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+
 def http_get_json(url, timeout=2.5):
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with _urlopen(url, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
     except Exception:
         return None
@@ -201,7 +232,7 @@ def http_get_json(url, timeout=2.5):
 
 def http_is_up(url, timeout=1.5):
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with _urlopen(url, timeout=timeout) as r:
             return 200 <= r.status < 400
     except Exception:
         return False
@@ -235,7 +266,7 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
         req = urllib.request.Request(
             url, data=data, headers={"Content-Type": "application/json"}, method="POST"
         )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _urlopen(req, timeout=timeout) as r:
             backend = r.headers.get("X-LLM-Backend", "?")
             model = r.headers.get("X-LLM-Model", "?")
             body = json.loads(r.read().decode("utf-8"))
@@ -253,14 +284,54 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
         path = f"{path}?{parsed.query}"
 
     conn_cls = http.client.HTTPSConnection if is_https else http.client.HTTPConnection
-    conn = conn_cls(host, port, timeout=min(10.0, max(1.0, float(timeout))))
     deadline = time.monotonic() + float(timeout)
+    conn = conn_cls(host, port, timeout=min(10.0, max(1.0, float(timeout))))
+
+    # Abort blocking socket I/O immediately when cancel_event fires without using short
+    # socket timeouts on HTTPResponse (CPython SocketIO permanently poisons itself after a timeout).
+    done_event = threading.Event()
+    sock_lock = threading.Lock()
+    active_sock = [None]
+
+    def _abort_socket():
+        with sock_lock:
+            s = active_sock[0]
+        if s is not None:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _cancel_watcher():
+        while not done_event.is_set():
+            if cancel_event.wait(0.05):
+                _abort_socket()
+                return
+
+    watcher = threading.Thread(target=_cancel_watcher, daemon=True)
+    watcher.start()
+
     try:
         conn.connect()
+        with sock_lock:
+            active_sock[0] = conn.sock
         if cancel_event.is_set():
             raise RequestCancelled("Request cancelled after connect")
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("timed out before sending HTTP request")
         if conn.sock is not None:
-            conn.sock.settimeout(float(timeout))
+            conn.sock.settimeout(remaining)
+
         conn.request(
             "POST",
             path,
@@ -270,17 +341,15 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
                 "Content-Length": str(len(data)),
             },
         )
-        # Poll socket readiness so cancel_event aborts promptly (closing TCP triggers upstream cancel)
-        while conn.sock is not None:
-            if cancel_event.is_set():
-                raise RequestCancelled("Request cancelled while awaiting response")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise socket.timeout("timed out waiting for HTTP response")
-            readable, _, _ = select.select([conn.sock], [], [], min(0.25, remaining))
-            if readable:
-                break
+
+        # Wait for response headers with real overall timeout; watcher aborts socket instantly on cancel
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("timed out waiting for HTTP response")
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining)
         resp = conn.getresponse()
+
         chunks = []
         while True:
             if cancel_event.is_set():
@@ -289,14 +358,15 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
             if remaining <= 0:
                 raise socket.timeout("timed out while reading HTTP response")
             if conn.sock is not None:
-                conn.sock.settimeout(min(0.25, remaining))
-            try:
-                chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
-            except socket.timeout:
-                continue
+                conn.sock.settimeout(remaining)
+            chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
             if not chunk:
                 break
             chunks.append(chunk)
+
+        if cancel_event.is_set():
+            raise RequestCancelled("Request cancelled during response read")
+
         raw = b"".join(chunks)
         if resp.status >= 400:
             raise urllib.error.HTTPError(
@@ -306,11 +376,21 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
         model = resp.getheader("X-LLM-Model", "?")
         body = json.loads(raw.decode("utf-8"))
         return body, backend, model
+    except RequestCancelled:
+        raise
+    except Exception:
+        if cancel_event.is_set():
+            raise RequestCancelled("Request cancelled during HTTP I/O") from None
+        raise
     finally:
+        done_event.set()
+        with sock_lock:
+            active_sock[0] = None
         try:
             conn.close()
         except Exception:
             pass
+        watcher.join(timeout=0.2)
 
 
 def _is_zombie_pid(pid):
@@ -349,13 +429,29 @@ def _pid_matches_expected(pid, expected_substr):
             # Empty cmdline corresponds to kernel threads or zombie processes
             return False
         target = expected_substr.lower()
-        # Check argv[0] and the first non-flag argument (e.g. `python3 -u router.py`)
-        head = [parts[0]]
+        exe_base = os.path.basename(parts[0])
+        if target in exe_base:
+            return True
+        if exe_base.startswith("python"):
+            # Skip interpreter flags, including two-token flags like `-W ignore` or `-X utf8`, and stop at `-c`/`-m`
+            idx = 1
+            while idx < len(parts):
+                tok = parts[idx]
+                if tok in ("-c", "-m"):
+                    return False
+                if tok in ("-w", "-x", "--check-hash-based-pycs"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                return target in tok
+            return False
+        # Generic fallback: check argv[0] and first non-flag argument
         for tok in parts[1:]:
             if not tok.startswith("-"):
-                head.append(tok)
-                break
-        return any(target in tok for tok in head)
+                return target in tok
+        return False
     except OSError:
         # Non-Linux or unreadable /proc entry: do not block stopping
         return True
@@ -368,6 +464,22 @@ def _infer_expected_process(pid_filename):
         return "ssh"
     if pid_filename == "router.pid":
         return "router.py"
+    return None
+
+
+def read_pidfile_alive(pid_filename, expected_substr=None):
+    """Return PID if pid_filename points to a live matching process; else None."""
+    path = os.path.join(RUN_DIR, pid_filename)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as pf:
+            pid = int(pf.read().strip())
+    except Exception:
+        return None
+    expected = expected_substr if expected_substr is not None else _infer_expected_process(pid_filename)
+    if pid_alive(pid) and _pid_matches_expected(pid, expected):
+        return pid
     return None
 
 

@@ -28,7 +28,6 @@ from .core import (
     router_url,
 )
 from .nodes import _resolve_target_meta, ensure_router_running
-from .chat import stream_chat
 
 # --- DYNAMIC MULTI-MACHINE PARALLEL CODE REVIEW ---
 
@@ -1013,6 +1012,33 @@ def _synthesize_findings(cfg, synth_rev, findings_blocks, omitted_rule, ground_t
                     compacted.append(f"### Compacted batch {b_idx}\n{content}")
             if compacted:
                 merged = "\n\n".join(compacted)
+                # Run one extra reduction pass if compacted batches still exceed the synthesis budget
+                if len(merged) > findings_budget and len(compacted) > 1:
+                    print(
+                        f"  [synth] Running final compaction pass on {synth_rev['node']} ({synth_rev['target']})...",
+                        flush=True,
+                    )
+                    payload = {
+                        "model": synth_rev["target"],
+                        "messages": [
+                            {"role": "system", "content": synth_sys},
+                            {"role": "user", "content": merged[:findings_budget]},
+                        ],
+                        "options": {"temperature": 0.1},
+                        "stream": False,
+                        "think": False,
+                    }
+                    body, _, _ = http_post_json(f"{rurl}/api/chat", payload, timeout=300.0)
+                    reduced = ((body.get("message") or {}).get("content") or "").strip()
+                    if reduced:
+                        merged = reduced
+
+    # Hard-cap merged findings so final synthesis never silently overflows the synthesizer's num_ctx
+    if len(merged) > findings_budget:
+        cut = merged.rfind("\n", 0, findings_budget)
+        if cut < findings_budget // 2:
+            cut = findings_budget
+        merged = merged[:cut].rstrip() + "\n\n... [ADDITIONAL FINDINGS TRUNCATED TO FIT SYNTHESIS CONTEXT]"
 
     user_content = (
         f"=== DRAFT REVIEWS TO VERIFY & MERGE ===\n{merged}\n\n"
@@ -1036,6 +1062,8 @@ def _synthesize_findings(cfg, synth_rev, findings_blocks, omitted_rule, ground_t
         body, _, _ = http_post_json(f"{rurl}/api/chat", payload, timeout=300.0)
         return ((body.get("message") or {}).get("content") or "").strip()
 
+    from .chat import stream_chat
+
     return stream_chat(
         cfg,
         synth_rev["target"],
@@ -1049,25 +1077,55 @@ def _synthesize_findings(cfg, synth_rev, findings_blocks, omitted_rule, ground_t
 
 _BANNED_PRINT_LOGGING_RE = re.compile(
     r"(?:using\s+`?print(?:\(\))?`?.*logging\s+module|replace\s+`?print\b.*logging\.(?:error|warning|info|debug))",
+    re.IGNORECASE | re.DOTALL,
+)
+_BULLET_LINE_REF_RE = re.compile(
+    r"^\s*(?:[-*]|\d+\.)\s+(?:\*\*([^*]+)\*\*|`([^`]+)`)\s*\(\s*Lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?",
     re.IGNORECASE,
 )
-_BULLET_LINE_REF_RE = re.compile(r"^\s*[-*]\s+\*\*([^*]+)\*\*\s*\(Lines?\s+(\d+)")
 _STATIC_LINE_RE = re.compile(r"\(Lines?\s+(\d+)\)", re.IGNORECASE)
-_DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.MULTILINE)
+_DIFF_PLUS_PATH_RE = re.compile(r"^\+\+\+\s+(?:\"b/(.+?)\"|b/(.+?))\s*$", re.MULTILINE)
+_DIFF_GIT_PATH_RE = re.compile(r"^diff --git (?:\"a/.+?\"|a/.+?) (?:\"b/(.+?)\"|b/(.+?))$", re.MULTILINE)
 
 
 def _extract_diff_files(items):
-    """Extract existing file paths touched by git diff/commit items."""
+    """Extract existing file paths touched by git diff/commit items (works from repo subdirectories and with spaces)."""
+    git_root = None
+    root_proc = _run_git(["rev-parse", "--show-toplevel"])
+    if root_proc is not None and root_proc.returncode == 0 and root_proc.stdout.strip():
+        git_root = root_proc.stdout.strip()
+
     paths = []
     seen = set()
+
+    def _maybe_add(raw_cand):
+        cand = (raw_cand or "").strip().strip('"')
+        if not cand or cand == "/dev/null":
+            return
+        resolved = None
+        if os.path.isfile(cand):
+            resolved = cand
+        elif git_root:
+            full = os.path.join(git_root, cand)
+            if os.path.isfile(full):
+                try:
+                    resolved = os.path.relpath(full, os.getcwd())
+                except ValueError:
+                    resolved = full
+        if resolved and resolved not in seen:
+            seen.add(resolved)
+            paths.append(resolved)
+
     for label, txt in items:
         if not label.startswith("git "):
             continue
-        for m in _DIFF_GIT_PATH_RE.finditer(txt):
-            cand = m.group(2).strip()
-            if cand and cand != "/dev/null" and cand not in seen and os.path.isfile(cand):
-                seen.add(cand)
-                paths.append(cand)
+        found_plus = False
+        for m in _DIFF_PLUS_PATH_RE.finditer(txt):
+            found_plus = True
+            _maybe_add(m.group(1) or m.group(2))
+        if not found_plus:
+            for m in _DIFF_GIT_PATH_RE.finditer(txt):
+                _maybe_add(m.group(1) or m.group(2))
     return paths
 
 
@@ -1103,45 +1161,55 @@ def _filter_review_noise(report, items):
         base_counts[base] = base_counts.get(base, 0) + 1
         base_line_counts[base] = count
 
+    raw_lines = report.splitlines()
     kept_lines = []
     saw_bullet = False
     kept_bullet = False
-    dropping_bullet = False
-    for line in report.splitlines():
-        is_top_bullet = bool(re.match(r"^[-*]\s+", line))
-        is_bullet = bool(re.match(r"^\s*[-*]\s+", line))
-        if dropping_bullet:
-            # Drop indented continuation lines belonging to the filtered-out bullet
-            if line.strip() and line.startswith((" ", "\t")) and not is_top_bullet:
-                continue
-            dropping_bullet = False
-
+    i = 0
+    while i < len(raw_lines):
+        line = raw_lines[i]
+        is_bullet = bool(re.match(r"^\s*(?:[-*]|\d+\.)\s+", line))
         if is_bullet:
             saw_bullet = True
-            if _BANNED_PRINT_LOGGING_RE.search(line):
-                dropping_bullet = True
-                continue
-            m_ref = _BULLET_LINE_REF_RE.match(line)
-            if m_ref:
-                fname = m_ref.group(1).strip()
-                lineno = int(m_ref.group(2))
-                max_ln = line_counts.get(fname)
-                if max_ln is None:
-                    base = os.path.basename(fname)
-                    if base_counts.get(base) == 1:
-                        max_ln = base_line_counts.get(base)
-                if max_ln is not None and (lineno < 1 or lineno > max_ln):
-                    dropping_bullet = True
-                    continue
-            kept_bullet = True
+            # Collect the full bullet block (including indented continuation lines)
+            block = [line]
+            j = i + 1
+            while j < len(raw_lines):
+                nxt = raw_lines[j]
+                is_top_bullet = bool(re.match(r"^(?:[-*]|\d+\.)\s+", nxt))
+                if nxt.strip() and nxt.startswith((" ", "\t")) and not is_top_bullet:
+                    block.append(nxt)
+                    j += 1
+                else:
+                    break
+            block_text = "\n".join(block)
+            drop = bool(_BANNED_PRINT_LOGGING_RE.search(block_text))
+            if not drop:
+                m_ref = _BULLET_LINE_REF_RE.match(line)
+                if m_ref:
+                    fname = (m_ref.group(1) or m_ref.group(2) or "").strip()
+                    start_ln = int(m_ref.group(3))
+                    end_ln = int(m_ref.group(4)) if m_ref.group(4) else start_ln
+                    max_ln = line_counts.get(fname)
+                    if max_ln is None:
+                        base = os.path.basename(fname)
+                        if base_counts.get(base) == 1:
+                            max_ln = base_line_counts.get(base)
+                    if max_ln is not None and (start_ln < 1 or start_ln > max_ln or end_ln > max_ln):
+                        drop = True
+            if not drop:
+                kept_bullet = True
+                kept_lines.extend(block)
+            i = j
+            continue
         kept_lines.append(line)
+        i += 1
 
     if saw_bullet and not kept_bullet:
         return "No concrete bugs were found."
 
     # Prune headings left completely empty after dropping bullets
     pruned = []
-    n_lines = len(kept_lines)
     for idx, line in enumerate(kept_lines):
         if re.match(r"^#{1,6}\s+", line.strip()):
             has_body = False
@@ -1220,9 +1288,11 @@ def cmd_review(args):
 
     orch_mode = get_orchestration_mode(cfg)
     parent_b = get_parent_backend(cfg)
+    standby_parent_revs = []
     if not args.roles and orch_mode == "offload":
         child_revs = [r for r in reviewers if get_node_role(cfg, r["node"]) == "child"]
         if child_revs:
+            standby_parent_revs = [r for r in reviewers if r["node"] == parent_b]
             reviewers = child_revs
 
     if getattr(args, "fast", False) and not args.roles and len(reviewers) > 1:
@@ -1383,16 +1453,17 @@ def cmd_review(args):
         print("\nRunning reviews in parallel...", flush=True)
 
         global_cancel = threading.Event()
+        failed_lenses = []
         try:
             with ThreadPoolExecutor(max_workers=n) as pool:
                 fut_map = {
                     pool.submit(
                         _run_one, rev, lt, sp, single_chunk["text"], single_chunk["label"], idx, global_cancel
-                    ): (rev, lt)
+                    ): (rev, lt, sp, idx)
                     for idx, (rev, lt, sp) in enumerate(tasks)
                 }
                 for fut in as_completed(fut_map):
-                    rev, lt = fut_map[fut]
+                    rev, lt, sp, idx = fut_map[fut]
                     try:
                         res = fut.result()
                         results.append(res)
@@ -1405,12 +1476,40 @@ def cmd_review(args):
                         pass
                     except Exception as exc:
                         failed_nodes.add(rev["node"])
+                        failed_lenses.append((lt, sp, idx))
                         print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
         except KeyboardInterrupt:
             global_cancel.set()
             raise
         finally:
             global_cancel.set()
+
+        # Failover dropped lenses to a surviving healthy reviewer or standby parent (in offload mode)
+        if failed_lenses:
+            fallback_rev = None
+            if results:
+                best_ok = max(results, key=lambda r: r["tps"])
+                fallback_rev = next((r for r in reviewers if r["target"] == best_ok["target"]), None)
+            elif standby_parent_revs:
+                fallback_rev = standby_parent_revs[0]
+                print(
+                    f"  [failover] Child reviewer(s) failed in offload mode; falling back to parent '{fallback_rev['node']}'...",
+                    flush=True,
+                )
+            if fallback_rev is not None:
+                for lt, sp, idx in failed_lenses:
+                    try:
+                        res = _run_one(
+                            fallback_rev, lt, sp, single_chunk["text"], single_chunk["label"], idx, cancel_event=None
+                        )
+                        results.append(res)
+                        print(
+                            f"  [OK] {res['node']:10s} ({res['target']}) | {res['lens']} [failover] | "
+                            f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(f"  [ERR] Failover {fallback_rev['node']} ({lt}): {exc}", flush=True)
         results.sort(key=lambda r: r["chunk_idx"])
     else:
         for rev in reviewers:
@@ -1432,10 +1531,13 @@ def cmd_review(args):
         completed_by_node = {}
         cond = threading.Condition()
         active_threads = [n]
+        total_workers = [n]
+        standby_activated = [False]
         stop_flag = [False]
         total_chunks = len(chunks)
         hedge_min = 30.0 if args.deep else 12.0
         hedge_max = 90.0 if args.deep else 45.0
+        threads = []
 
         def _cancel_all_in_flight():
             for infl in in_flight.values():
@@ -1445,6 +1547,7 @@ def cmd_review(args):
         def _worker(rev):
             my_node = rev["node"]
             decremented = False
+            consecutive_errs = 0
             try:
                 while True:
                     job = None
@@ -1525,6 +1628,7 @@ def cmd_review(args):
                         res = _run_one(
                             rev, ch["label"], sys_prompt, ch["text"], ch["label"], job["idx"], cancel_event=my_cancel
                         )
+                        consecutive_errs = 0
                         first_to_finish = False
                         done_n = 0
                         with cond:
@@ -1555,6 +1659,7 @@ def cmd_review(args):
                         requeued = False
                         stale = False
                         retire_worker = False
+                        spawn_standby = []
                         with cond:
                             if (
                                 isinstance(exc, RequestCancelled)
@@ -1570,6 +1675,7 @@ def cmd_review(args):
                                     if not infl["active_nodes"]:
                                         in_flight.pop(job["idx"], None)
                             else:
+                                consecutive_errs += 1
                                 job["avoid_nodes"].add(my_node)
                                 infl = in_flight.get(job["idx"])
                                 still_active_elsewhere = False
@@ -1583,21 +1689,47 @@ def cmd_review(args):
                                         still_active_elsewhere = True
                                     else:
                                         in_flight.pop(job["idx"], None)
+                                failed_nodes.add(my_node)
+
+                                # In offload mode, wake up the standby parent worker if the last child worker fails
+                                if (
+                                    active_threads[0] <= 1
+                                    and standby_parent_revs
+                                    and not standby_activated[0]
+                                ):
+                                    standby_activated[0] = True
+                                    spawn_standby = list(standby_parent_revs)
+                                    active_threads[0] += len(spawn_standby)
+                                    total_workers[0] += len(spawn_standby)
+
                                 if (
                                     not still_active_elsewhere
-                                    and len(job["avoid_nodes"]) < len(reviewers)
+                                    and len(job["avoid_nodes"]) < total_workers[0]
                                     and active_threads[0] > 1
                                 ):
                                     job["attempts"] += 1
                                     pending.append(job)
                                     requeued = True
-                                # Retire a failing/timed-out worker if other healthy workers remain
-                                failed_nodes.add(my_node)
-                                if active_threads[0] > 1:
-                                    active_threads[0] -= 1
+
+                                # Retire failing worker if peers remain, or abort the last surviving worker after 2 consecutive failures
+                                if active_threads[0] > 1 or consecutive_errs >= 2:
+                                    active_threads[0] = max(0, active_threads[0] - 1)
                                     decremented = True
                                     retire_worker = True
                                 cond.notify_all()
+                        if spawn_standby:
+                            new_threads = []
+                            for s_rev in spawn_standby:
+                                print(
+                                    f"  [failover] Child workers failed in offload mode; activating parent '{s_rev['node']}' ({s_rev['target']})...",
+                                    flush=True,
+                                )
+                                st_thread = threading.Thread(target=_worker, args=(s_rev,), daemon=True)
+                                new_threads.append(st_thread)
+                            with cond:
+                                threads.extend(new_threads)
+                            for st_thread in new_threads:
+                                st_thread.start()
                         if not stale:
                             suffix = " -> re-queued to another node" if requeued else ""
                             retire_tag = " [worker retired]" if retire_worker else ""
@@ -1613,11 +1745,13 @@ def cmd_review(args):
                         active_threads[0] = max(0, active_threads[0] - 1)
                     cond.notify_all()
 
-        threads = [
+        initial_threads = [
             threading.Thread(target=_worker, args=(rev,), daemon=True)
             for rev in reviewers
         ]
-        for t in threads:
+        with cond:
+            threads.extend(initial_threads)
+        for t in initial_threads:
             t.start()
 
         try:
@@ -1636,13 +1770,19 @@ def cmd_review(args):
 
         # Give cancelled workers a brief bounded window to close their sockets cleanly
         join_deadline = time.monotonic() + 0.5
-        for t in threads:
+        for t in list(threads):
             rem = join_deadline - time.monotonic()
             if rem <= 0:
                 break
             t.join(timeout=rem)
 
         results = [results_by_idx[i] for i in sorted(results_by_idx)]
+        if 0 < len(results) < total_chunks:
+            print(
+                f"\n[WARN] Incomplete review: {len(results)}/{total_chunks} chunk(s) completed "
+                f"({total_chunks - len(results)} failed).",
+                flush=True,
+            )
 
     if not results:
         print("No review completed successfully.")

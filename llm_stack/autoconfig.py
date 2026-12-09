@@ -119,7 +119,7 @@ def probe_node_hardware(binfo):
             return {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
         if binfo.get("ssh_port"):
-            cmd += ["-p", str(binfo["ssh_port"])]
+            cmd += ["-p", str(int(binfo["ssh_port"]))]
         cmd += ["--", ssh_host, _HW_PROBE_SH]
     else:
         return {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}
@@ -160,9 +160,9 @@ def _infer_has_tools(capabilities, model_name, family=""):
     return any(tok in low for tok in ("qwen3", "qwen2.5", "glm", "llama3.1", "llama3.2", "llama3.3", "mistral", "ministral"))
 
 
-def probe_node_models(burl, bench=False, hw=None):
+def probe_node_models(burl, bench=False, hw=None, prefetched_tags=None):
     """Query /api/tags + /api/show on a backend and return deduplicated model metadata."""
-    tags = http_get_json(f"{burl.rstrip('/')}/api/tags", timeout=3.0)
+    tags = prefetched_tags if prefetched_tags is not None else http_get_json(f"{burl.rstrip('/')}/api/tags", timeout=3.0)
     if tags is None:
         return None
 
@@ -200,7 +200,7 @@ def probe_node_models(burl, bench=False, hw=None):
             }
         )
 
-    # Deduplicate clones sharing the same base_key (prefer baked variant matching hardware's recommended num_ctx)
+    # Deduplicate clones sharing the same base_key (prefer baked variant <= recommended num_ctx; never pick oversized ctx over base)
     dedup = {}
     for m in raw_models:
         key = m["base_key"]
@@ -212,8 +212,10 @@ def probe_node_models(burl, bench=False, hw=None):
             def _variant_rank(item):
                 bctx = item["baked_ctx"]
                 exact_match = 1 if (rec_ctx and bctx == rec_ctx) else 0
-                has_baked = 1 if bctx else 0
-                return (exact_match, has_baked, -(abs((bctx or 0) - (rec_ctx or 16384))))
+                not_oversized = 0 if (bctx and rec_ctx and bctx > rec_ctx) else 1
+                safe_baked = 1 if (bctx and (not rec_ctx or bctx <= rec_ctx)) else 0
+                target_ctx = rec_ctx or 16384
+                return (exact_match, not_oversized, safe_baked, -abs((bctx or target_ctx) - target_ctx))
 
             if _variant_rank(m) > _variant_rank(prev):
                 dedup[key] = m
@@ -254,6 +256,9 @@ def recommend_options(hw, model_info):
     ram = hw.get("ram_gb", 0.0)
     size = model_info.get("size_gb", 4.5)
 
+    # Unprobed remote HTTP endpoint (no SSH hardware telemetry): avoid artificially capping capable servers at 8k
+    if hw.get("gpu_vendor") == "unknown" and vram == 0.0 and ram == 0.0:
+        return {"num_ctx": 16384}
     # Comfortable full-VRAM fit (leaves headroom for KV cache)
     if vram >= 15.0 and size <= vram - 3.5:
         return {"num_ctx": 32768}
@@ -431,7 +436,8 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
 
         if zero_swap:
             # Zero-Swap specialization: pin 1 resident warm model per machine based on hardware class
-            is_deep_node = (not is_primary) and bool(arch_pool) and (ram >= 24.0 or vram >= 14.0)
+            unprobed_http = hw.get("gpu_vendor") == "unknown" and vram == 0.0 and ram == 0.0
+            is_deep_node = (not is_primary) and bool(arch_pool) and (ram >= 24.0 or vram >= 14.0 or unprobed_http)
             if is_primary and agent_pool:
                 chosen = max(
                     agent_pool,
@@ -663,8 +669,12 @@ def probe_cluster(cfg, bench=False):
         burl = binfo.get("url")
         if not burl:
             return bname, {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}, None
+        # Check /api/tags before running SSH hardware probe so offline nodes fail fast without SSH timeouts
+        tags = http_get_json(f"{burl.rstrip('/')}/api/tags", timeout=3.0)
+        if tags is None:
+            return bname, {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}, None
         hw = probe_node_hardware(binfo)
-        models = probe_node_models(burl, bench=bench, hw=hw)
+        models = probe_node_models(burl, bench=bench, hw=hw, prefetched_tags=tags)
         return bname, hw, models
 
     with ThreadPoolExecutor(max_workers=len(enabled)) as pool:
@@ -741,13 +751,59 @@ def cmd_auto(args):
         print("\n[preview] No changes written. Run 'llm-stack auto --apply' (or 'llm-stack sync --auto') to apply.")
         return True
 
-    # Apply cleanly: replace/merge recommended roles & pools (preserve unrelated custom roles unless --replace)
+    # Apply cleanly: replace/merge recommended roles & pools while preserving offline nodes and pruning stale auto-roles
     if getattr(args, "replace", False):
         cfg["roles"] = roles
         cfg["pools"] = pools
     else:
-        cfg.setdefault("roles", {}).update(roles)
-        cfg.setdefault("pools", {}).update(pools)
+        existing_roles = cfg.setdefault("roles", {})
+        probed_backends = set(reports.keys())
+        offline_enabled = {
+            bn
+            for bn, bi in (cfg.get("backends") or {}).items()
+            if is_enabled(bi) and bn not in probed_backends
+        }
+
+        # Prune stale auto-generated roles (identified by 'tier') on probed backends that changed class
+        pruned_roles = []
+        for rname in list(existing_roles.keys()):
+            rinfo = existing_roles[rname]
+            if (
+                isinstance(rinfo, dict)
+                and rinfo.get("backend") in probed_backends
+                and rinfo.get("tier")
+                and rname not in roles
+            ):
+                del existing_roles[rname]
+                pruned_roles.append(rname)
+        existing_roles.update(roles)
+
+        existing_pools = cfg.setdefault("pools", {})
+        preserved_offline = []
+        for pname, new_pool in pools.items():
+            merged_targets = list(new_pool.get("targets") or [])
+            prev_pool = existing_pools.get(pname)
+            if isinstance(prev_pool, dict) and offline_enabled:
+                for prev_t in prev_pool.get("targets") or []:
+                    if prev_t in merged_targets:
+                        continue
+                    prev_b = None
+                    if prev_t in existing_roles:
+                        prev_b = existing_roles[prev_t].get("backend")
+                    elif "/" in prev_t:
+                        prev_b = prev_t.split("/", 1)[0]
+                    if prev_b in offline_enabled:
+                        merged_targets.append(prev_t)
+                        if prev_t not in preserved_offline:
+                            preserved_offline.append(prev_t)
+            updated_pool = dict(new_pool)
+            updated_pool["targets"] = merged_targets
+            existing_pools[pname] = updated_pool
+
+        if pruned_roles:
+            print(f"\n[info] Replaced stale auto-configured role(s): {', '.join(pruned_roles)}")
+        if preserved_offline:
+            print(f"[info] Preserved offline node target(s) in pools: {', '.join(preserved_offline)}")
 
     cfg.setdefault("orchestration_mode", "parent-first")
     for bname, b_upd in backend_updates.items():

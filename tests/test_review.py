@@ -464,6 +464,152 @@ class TestReviewStragglerRescue(unittest.TestCase):
 
         self.assertEqual(used_models, ["lou-deep"])
 
+    def test_http_post_json_cancel_event_handles_slow_chunked_and_content_length(self):
+        def _run_slow(send_fn):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+
+            def _serve():
+                try:
+                    c, _ = srv.accept()
+                    c.recv(4096)
+                    send_fn(c)
+                    c.close()
+                except OSError:
+                    pass
+
+            threading.Thread(target=_serve, daemon=True).start()
+            try:
+                body, _, _ = core.http_post_json(
+                    f"http://127.0.0.1:{port}/api/chat",
+                    {"model": "m"},
+                    timeout=5.0,
+                    cancel_event=threading.Event(),
+                )
+                return body
+            finally:
+                srv.close()
+
+        def _slow_chunked(c):
+            c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"a\": 1,")
+            time.sleep(0.35)
+            c.sendall(b"\r\n9")
+            time.sleep(0.35)
+            c.sendall(b"\r\n \"b\": 22}\r\n0\r\n\r\n")
+
+        def _slow_cl(c):
+            payload = b'{"ok": true}'
+            c.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode())
+            time.sleep(0.35)
+            c.sendall(payload)
+
+        self.assertEqual(_run_slow(_slow_chunked), {"a": 1, "b": 22})
+        self.assertEqual(_run_slow(_slow_cl), {"ok": True})
+
+    def test_review_offload_mode_falls_back_to_parent_when_child_fails(self):
+        called = []
+
+        def fake_post(url, payload, timeout=240.0, cancel_event=None):
+            called.append(payload["model"])
+            if payload["model"] == "lou-deep":
+                raise RuntimeError("lou disconnected mid-review")
+            return ({"message": {"content": "No concrete bugs found."}, "eval_count": 6, "eval_duration": 10**8}, "local", "m")
+
+        cfg_offload = {
+            "router_host": "127.0.0.1",
+            "router_port": 11400,
+            "default_backend": "local",
+            "orchestration_mode": "offload",
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True, "url": "http://127.0.0.1:11434"},
+                "lou": {"type": "ssh", "node_role": "child", "enabled": True, "url": "http://127.0.0.1:11435"},
+            },
+        }
+        fake_reviewers = [
+            {"node": "local", "target": "chat-general", "model": "m", "ctx": 16384},
+            {"node": "lou", "target": "lou-deep", "model": "m", "ctx": 16384},
+        ]
+        # Chunked mode offload failover to standby parent
+        args = types.SimpleNamespace(
+            diff=False, branch=None, commit=None, files=["cli.py"], ext=None,
+            list_files=False, chunk_size=4000, max_chunks=24, no_chunk=False,
+            max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
+            raw=False, no_synth=True, synth_role=None, no_static=True,
+            think=False, save=None, fast=False,
+        )
+        orig_open = open
+
+        def safe_open(path, mode="r", *a, **kw):
+            return mock.mock_open().return_value if "w" in mode else orig_open(path, mode, *a, **kw)
+
+        with mock.patch.object(review, "load_config", return_value=cfg_offload), \
+             mock.patch.object(review, "http_is_up", return_value=True), \
+             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+             mock.patch.object(review, "http_post_json", side_effect=fake_post), \
+             mock.patch("builtins.open", side_effect=safe_open):
+            review.cmd_review(args)
+
+        self.assertIn("lou-deep", called)
+        self.assertIn("chat-general", called)
+
+    def test_review_last_worker_aborts_after_two_consecutive_failures(self):
+        attempts = [0]
+
+        def always_fail(url, payload, timeout=240.0, cancel_event=None):
+            attempts[0] += 1
+            raise RuntimeError("backend dead")
+
+        fake_reviewers = [{"node": "local", "target": "chat-general", "model": "m", "ctx": 16384}]
+        args = types.SimpleNamespace(
+            diff=False, branch=None, commit=None, files=["router.py"], ext=None,
+            list_files=False, chunk_size=4000, max_chunks=10, no_chunk=False,
+            max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
+            raw=False, no_synth=True, synth_role=None, no_static=True,
+            think=False, save=None, fast=False,
+        )
+        with mock.patch.object(review, "http_is_up", return_value=True), \
+             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+             mock.patch.object(review, "http_post_json", side_effect=always_fail):
+            with self.assertRaises(SystemExit):
+                review.cmd_review(args)
+        # Must abort after 2 consecutive failures instead of attempting all 10 chunks
+        self.assertEqual(attempts[0], 2)
+
+    def test_filter_review_noise_multiline_banned_and_end_line_range(self):
+        items = [("router.py", "\n".join(f"{i:4d} | line {i}" for i in range(1, 51)))]
+        noisy = (
+            "- **router.py** (Line 10): Replace `print()` calls with\n"
+            "  logging.error for better diagnostics.\n"
+            "- **router.py** (Lines 10-999): Out of range end line.\n"
+            "1. `router.py` (Line 20): Concrete real issue.\n"
+        )
+        cleaned = review._filter_review_noise(noisy, items)
+        self.assertNotIn("logging.error", cleaned)
+        self.assertNotIn("999", cleaned)
+        self.assertIn("Concrete real issue", cleaned)
+
+    def test_extract_diff_files_handles_spaces_and_subdirectory(self):
+        import os as _os
+        with tempfile.TemporaryDirectory() as td:
+            sub = _os.path.join(td, "sub")
+            _os.makedirs(sub)
+            spaced = _os.path.join(td, "my file.py")
+            with open(spaced, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            diff = 'diff --git "a/my file.py" "b/my file.py"\n--- "a/my file.py"\n+++ "b/my file.py"\n@@ -1 +1 @@\n-x = 1\n+x = 2\n'
+            orig_cwd = _os.getcwd()
+            _os.chdir(sub)
+            try:
+                fake_root = types.SimpleNamespace(returncode=0, stdout=td + "\n")
+                with mock.patch.object(review, "_run_git", return_value=fake_root):
+                    found = review._extract_diff_files([("git diff", diff)])
+                self.assertEqual(found, [_os.path.relpath(spaced, sub)])
+            finally:
+                _os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

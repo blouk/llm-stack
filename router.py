@@ -31,6 +31,7 @@ from llm_stack.core import (  # noqa: E402
     get_orchestration_mode,
     get_parent_backend,
     normalize_model_name,
+    read_pidfile_alive,
 )
 
 CONFIG_PATH = os.environ.get("LLM_STACK_CONFIG", os.path.join(STACK_DIR, "config.json"))
@@ -46,6 +47,7 @@ STICKY_WAIT_SECONDS = float(os.environ.get("LLM_STACK_STICKY_WAIT", "2.0"))
 PREFIX_AFFINITY_TTL = float(os.environ.get("LLM_STACK_AFFINITY_TTL", "600"))
 PREFIX_AFFINITY_MAX = 256
 VRAM_POLL_INTERVAL = float(os.environ.get("LLM_STACK_VRAM_POLL", "4"))
+VRAM_POLL_FAIL_THRESHOLD = max(1, int(os.environ.get("LLM_STACK_VRAM_FAIL_THRESHOLD", "2")))
 WATCHDOG_INTERVAL = float(os.environ.get("LLM_STACK_WATCHDOG_INTERVAL", "30"))
 WATCHDOG_MAX_BACKOFF = float(os.environ.get("LLM_STACK_WATCHDOG_MAX_BACKOFF", "300"))
 MAX_REQUEST_BODY_BYTES = int(os.environ.get("LLM_STACK_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
@@ -81,8 +83,10 @@ _metrics = {}
 _recent_requests = deque(maxlen=50)
 _tunnel_last_retry = {}
 _tunnel_retry_count = {}
+_watchdog_lock = threading.Lock()
 _watchdog_procs = {}       # {backend_name: subprocess.Popen}
-_vram_online = {}          # {backend_name: bool} for transition-only logging
+_vram_online = {}          # {backend_name: bool} for transition-only logging (guarded by _state_lock)
+_vram_fail_counts = {}     # {backend_name: int} consecutive missed /api/ps polls (guarded by _state_lock)
 _vram_loaded = {}          # {backend_name: set(model_names)}
 _prefix_affinity = OrderedDict()  # {prefix_hash: (backend_name, model_name, monotonic_ts)}
 
@@ -171,6 +175,8 @@ def _wait_for_backend_slot(bname, max_conc, timeout_s=STICKY_WAIT_SECONDS):
     deadline = time.monotonic() + timeout_s
     with _state_lock:
         while _in_flight.get(bname, 0) >= max_conc:
+            if _unhealthy_until.get(bname, 0.0) > time.monotonic():
+                return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -345,27 +351,48 @@ def _poll_vram_once(cfg):
                 names = {m.get("name") for m in ps.get("models", []) if m.get("name")}
                 with _state_lock:
                     _vram_loaded[bname] = names
-                if _vram_online.get(bname) is False:
+                    _vram_fail_counts.pop(bname, None)
+                    was_offline = _vram_online.get(bname) is False
+                    _vram_online[bname] = True
+                if was_offline:
                     _mark_healthy(bname)
                     ts = time.strftime("%Y-%m-%d %H:%M:%S")
                     sys.stdout.write(f"[{ts}] [vram-poll] Backend '{bname}' is back online (re-enabled in pools)\n")
                     sys.stdout.flush()
-                _vram_online[bname] = True
             else:
+                with _state_lock:
+                    prev_online = _vram_online.get(bname)
+                    in_flight_now = _in_flight.get(bname, 0)
+                    fails = _vram_fail_counts.get(bname, 0) + 1
+                    _vram_fail_counts[bname] = fails
+                # Fast-fail backends offline at startup or already offline; apply hysteresis for
+                # previously healthy (especially busy/loading) nodes so a single /api/ps stall
+                # never evicts warm VRAM or active KV sessions.
+                if prev_online is True:
+                    needed = max(3, VRAM_POLL_FAIL_THRESHOLD + 1) if in_flight_now > 0 else VRAM_POLL_FAIL_THRESHOLD
+                    if fails < needed:
+                        continue
                 # Keep disconnected node deprioritized in all pools and purge stale VRAM/KV state
                 _mark_unhealthy(bname, cooldown=max(COOLDOWN_SECONDS, VRAM_POLL_INTERVAL * 3.0))
-                if _vram_online.get(bname) is not False:
+                with _state_lock:
+                    was_not_offline = _vram_online.get(bname) is not False
+                    _vram_online[bname] = False
+                if was_not_offline:
                     ts = time.strftime("%Y-%m-%d %H:%M:%S")
                     sys.stderr.write(
                         f"[{ts}] [vram-poll] Backend '{bname}' ({burl}) unreachable; shifted traffic to healthy nodes\n"
                     )
                     sys.stderr.flush()
-                _vram_online[bname] = False
 
 
 def _vram_poller_loop(stop_event):
     if VRAM_POLL_INTERVAL <= 0:
         return
+    # Run one immediate startup poll so offline nodes are detected before the first request
+    try:
+        _poll_vram_once(load_config())
+    except Exception:
+        pass
     while not stop_event.wait(VRAM_POLL_INTERVAL):
         try:
             _poll_vram_once(load_config())
@@ -467,10 +494,11 @@ def _tcp_port_open(host, port, timeout=0.5):
 
 def _reap_watchdog_procs():
     """Reap exited SSH tunnel children spawned by the watchdog to prevent zombie accumulation."""
-    for name in list(_watchdog_procs.keys()):
-        proc = _watchdog_procs.get(name)
-        if proc is not None and proc.poll() is not None:
-            _watchdog_procs.pop(name, None)
+    with _watchdog_lock:
+        for name in list(_watchdog_procs.keys()):
+            proc = _watchdog_procs.get(name)
+            if proc is not None and proc.poll() is not None:
+                _watchdog_procs.pop(name, None)
 
 
 def _ensure_ssh_tunnel(bname, binfo):
@@ -481,23 +509,28 @@ def _ensure_ssh_tunnel(bname, binfo):
     if not local_port or not ssh_host:
         return False
     if _tcp_port_open("127.0.0.1", int(local_port), timeout=0.5):
-        _tunnel_retry_count.pop(bname, None)
+        with _watchdog_lock:
+            _tunnel_retry_count.pop(bname, None)
         return True
 
-    # Avoid spawning overlapping SSH processes if the previous attempt is still connecting
-    existing = _watchdog_procs.get(bname)
-    if existing is not None and existing.poll() is None:
+    # Avoid spawning overlapping SSH/autossh processes when one is already running (from watchdog or CLI start)
+    with _watchdog_lock:
+        existing = _watchdog_procs.get(bname)
+        if existing is not None and existing.poll() is None:
+            return False
+    if read_pidfile_alive(f"tunnel-{bname}.pid") is not None:
         return False
 
     now = time.monotonic()
-    retry_n = _tunnel_retry_count.get(bname, 0)
-    base_delay = max(15.0, WATCHDOG_INTERVAL)
-    backoff_delay = min(WATCHDOG_MAX_BACKOFF, base_delay * (2 ** min(retry_n, 4)))
-    last = _tunnel_last_retry.get(bname, 0.0)
-    if last > 0.0 and (now - last) < backoff_delay:
-        return False
-    _tunnel_last_retry[bname] = now
-    _tunnel_retry_count[bname] = retry_n + 1
+    with _watchdog_lock:
+        retry_n = _tunnel_retry_count.get(bname, 0)
+        base_delay = max(15.0, WATCHDOG_INTERVAL)
+        backoff_delay = min(WATCHDOG_MAX_BACKOFF, base_delay * (2 ** min(retry_n, 4)))
+        last = _tunnel_last_retry.get(bname, 0.0)
+        if last > 0.0 and (now - last) < backoff_delay:
+            return False
+        _tunnel_last_retry[bname] = now
+        _tunnel_retry_count[bname] = retry_n + 1
 
     try:
         cmd, env, _ = build_ssh_tunnel_cmd(binfo)
@@ -519,7 +552,8 @@ def _ensure_ssh_tunnel(bname, binfo):
                 env=env,
                 start_new_session=True,
             )
-        _watchdog_procs[bname] = proc
+        with _watchdog_lock:
+            _watchdog_procs[bname] = proc
         with open(os.path.join(RUN_DIR, f"tunnel-{bname}.pid"), "w", encoding="utf-8") as pf:
             pf.write(str(proc.pid))
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -592,7 +626,7 @@ def resolve_route(cfg, requested_model):
                 return prefix, None, rest, {}, f"Backend '{prefix}' has no URL configured"
             return prefix, burl, rest, {}, None
 
-    default_b = cfg.get("default_backend", "local")
+    default_b = get_parent_backend(cfg)
     if default_b not in backends:
         return default_b, None, requested_model, {}, f"Default backend '{default_b}' is not configured"
     binfo = backends[default_b]
@@ -803,10 +837,10 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
                     tags.append("tools")
 
                 is_kv_hit = aff_hit is not None and aff_hit == (bn, rm)
-                if is_kv_hit:
+                if is_kv_hit and not (offload_eligible and nrole == "parent"):
                     score += 50.0
                     tags.append("kv-hit")
-                    if inflight >= max_conc and not (offload_eligible and nrole == "parent"):
+                    if inflight >= max_conc:
                         sticky_target = (bn, max_conc)
 
                 if _is_model_warm(loaded, rm):
@@ -821,10 +855,10 @@ def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_h
                 # Topology-aware orchestration policy (parent-first vs offload)
                 if offload_eligible:
                     if nrole == "child":
-                        score += 45.0
+                        score += 60.0
                         tags.append("offload:child")
                     else:
-                        score -= 45.0
+                        score -= 60.0
                         tags.append("parent-reserve")
                 elif orch_mode == "parent-first":
                     if nrole == "parent" and intent in ("trivial", "general"):
@@ -1019,6 +1053,7 @@ def _resolve_and_acquire_first(cfg, requested_model, req_info=None):
             st_backend, st_max_conc = sticky_target
             deadline = time.monotonic() + STICKY_WAIT_SECONDS
             st_failed = False
+            did_wait = False
             while _in_flight.get(st_backend, 0) >= st_max_conc:
                 if _unhealthy_until.get(st_backend, 0.0) > time.monotonic():
                     st_failed = True
@@ -1026,9 +1061,10 @@ def _resolve_and_acquire_first(cfg, requested_model, req_info=None):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                did_wait = True
                 _slot_cond.wait(timeout=remaining)
-            if st_failed or _in_flight.get(st_backend, 0) < st_max_conc:
-                sticky_waited = not st_failed
+            if did_wait or st_failed:
+                sticky_waited = (not st_failed) and (_in_flight.get(st_backend, 0) < st_max_conc)
                 ordered, reasons, _ = _rank_pool_locked(
                     requested_model, strategy, cand_with_meta, req_info, aff_hit, orch_mode=orch_mode
                 )
@@ -1151,7 +1187,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                 if len(chunk) < chunk_size:
                     raise ValueError("Truncated chunked request body")
                 parts.append(chunk)
-                self.rfile.readline(65537)
+                crlf = self.rfile.readline(65537)
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError("Invalid chunk terminator in chunked request body")
             return b"".join(parts) if parts else b"{}"
 
         raw_len = self.headers.get("Content-Length")
@@ -1216,7 +1254,9 @@ class RouterHandler(BaseHTTPRequestHandler):
 
         def _fetch(bname, burl):
             out = {}
-            eff_timeout = min(timeout, 0.6) if _vram_online.get(bname) is False else timeout
+            with _state_lock:
+                is_offline = _vram_online.get(bname) is False
+            eff_timeout = min(timeout, 0.6) if is_offline else timeout
             for idx_ep, ep in enumerate(endpoints):
                 res = backend_get_json(burl, ep, timeout=eff_timeout, quiet=True)
                 out[ep] = res
@@ -1340,14 +1380,16 @@ class RouterHandler(BaseHTTPRequestHandler):
                         }
                     )
             for role_name, role in roles.items():
-                binfo = backends.get(role.get("backend"))
-                if binfo and is_enabled(binfo):
+                rb = role.get("backend")
+                rm = role.get("model")
+                binfo = backends.get(rb) if rb else None
+                if binfo and rm and is_enabled(binfo):
                     items.append(
                         {
                             "id": role_name,
                             "object": "model",
                             "created": now,
-                            "owned_by": f"{role['backend']}:{role['model']}",
+                            "owned_by": f"{rb}:{rm}",
                         }
                     )
             probed = self._probe_backends_parallel(backends, ("/api/tags",), timeout=2.5)
@@ -1385,15 +1427,17 @@ class RouterHandler(BaseHTTPRequestHandler):
                         }
                     )
             for role_name, role in roles.items():
-                binfo = backends.get(role.get("backend"))
-                if binfo and is_enabled(binfo):
+                rb = role.get("backend")
+                rm = role.get("model")
+                binfo = backends.get(rb) if rb else None
+                if binfo and rm and is_enabled(binfo):
                     models.append(
                         {
                             "name": role_name,
                             "model": role_name,
                             "details": {
-                                "family": role["backend"],
-                                "target_model": role["model"],
+                                "family": rb,
+                                "target_model": rm,
                             },
                         }
                     )
@@ -1428,9 +1472,20 @@ class RouterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/version":
-            for binfo in backends.values():
+            with _state_lock:
+                online_snap = dict(_vram_online)
+            parent_b = get_parent_backend(cfg)
+            ordered_b = sorted(
+                backends.items(),
+                key=lambda item: (
+                    0 if online_snap.get(item[0]) is not False else 1,
+                    0 if item[0] == parent_b else 1,
+                ),
+            )
+            for bname, binfo in ordered_b:
                 if is_enabled(binfo) and binfo.get("url"):
-                    v = backend_get_json(binfo["url"], "/api/version", timeout=2.0, quiet=True)
+                    eff_to = 0.6 if online_snap.get(bname) is False else 2.0
+                    v = backend_get_json(binfo["url"], "/api/version", timeout=eff_to, quiet=True)
                     if v:
                         self._send_json(200, v)
                         return
@@ -1469,6 +1524,7 @@ class RouterHandler(BaseHTTPRequestHandler):
         if not isinstance(requested_model, str) or not requested_model.strip():
             self._send_json(400, {"error": f"Missing '{model_key}' field"})
             return
+        requested_model = requested_model.strip()
 
         req_info = _inspect_request(body, self.headers) if path in (
             "/v1/chat/completions",
@@ -1563,7 +1619,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                         )
                         continue
 
-                    if resp.status < 500:
+                    if resp.status >= 500:
+                        _mark_unhealthy(bname)
+                    else:
                         _mark_healthy(bname)
 
                     self.send_response(resp.status)
@@ -1589,39 +1647,107 @@ class RouterHandler(BaseHTTPRequestHandler):
                         except (BrokenPipeError, ConnectionResetError) as cw_exc:
                             raise _ClientWriteError() from cw_exc
 
+                    def _stream_with_disconnect_watch(chunk_writer):
+                        """Relay streaming chunks while aborting upstream promptly if the client closes."""
+                        client_aborted = threading.Event()
+                        up_sock = conn.sock
+                        cl_sock = self.connection
+                        wake_r, wake_w = os.pipe()
+
+                        def _watch_client_eof():
+                            try:
+                                if cl_sock is None or cl_sock.fileno() < 0:
+                                    return
+                            except Exception:
+                                return
+                            while True:
+                                try:
+                                    readable, _, _ = select.select([cl_sock, wake_r], [], [], 1.0)
+                                except (ValueError, TypeError, OSError):
+                                    return
+                                if wake_r in readable:
+                                    return
+                                if cl_sock not in readable:
+                                    continue
+                                try:
+                                    peek = cl_sock.recv(1, socket.MSG_PEEK)
+                                except (ConnectionResetError, BrokenPipeError, OSError):
+                                    peek = b""
+                                if peek == b"":
+                                    client_aborted.set()
+                                    if up_sock is not None:
+                                        try:
+                                            up_sock.shutdown(socket.SHUT_RDWR)
+                                        except OSError:
+                                            pass
+                                    return
+                                # Unexpected pipelined request bytes from client: stop watching
+                                return
+
+                        watcher = threading.Thread(target=_watch_client_eof, daemon=True)
+                        watcher.start()
+                        try:
+                            while True:
+                                if client_aborted.is_set() or _client_disconnected(cl_sock):
+                                    client_aborted.set()
+                                    return False
+                                try:
+                                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                                except Exception:
+                                    if client_aborted.is_set():
+                                        return False
+                                    raise
+                                if not chunk:
+                                    if client_aborted.is_set():
+                                        return False
+                                    break
+                                chunk_writer(chunk)
+                            return True
+                        finally:
+                            try:
+                                os.write(wake_w, b"x")
+                            except OSError:
+                                pass
+                            watcher.join(timeout=0.35)
+                            for fd in (wake_r, wake_w):
+                                try:
+                                    os.close(fd)
+                                except OSError:
+                                    pass
+
                     resp_len = resp.getheader("Content-Length")
                     if resp_len is not None:
+                        try:
+                            expected_len = int(resp_len.strip())
+                        except ValueError:
+                            expected_len = None
                         self.send_header("Content-Length", resp_len)
                         _end_client_headers()
                         headers_sent = True
+                        forwarded = 0
                         while True:
                             chunk = resp.read(8192)
                             if not chunk:
                                 break
                             _write_client(chunk)
+                            forwarded += len(chunk)
+                        if expected_len is not None and forwarded < expected_len:
+                            raise http.client.IncompleteRead(b"", expected_len - forwarded)
                     elif self.request_version == "HTTP/1.0":
                         self.close_connection = True
                         _end_client_headers()
                         headers_sent = True
-                        while True:
-                            if _client_disconnected(self.connection):
-                                return
-                            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
-                            if not chunk:
-                                break
-                            _write_client(chunk)
+                        if not _stream_with_disconnect_watch(_write_client):
+                            return
                     else:
                         self.send_header("Transfer-Encoding", "chunked")
                         _end_client_headers()
                         headers_sent = True
-                        while True:
-                            if _client_disconnected(self.connection):
-                                self.close_connection = True
-                                return
-                            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
-                            if not chunk:
-                                break
-                            _write_client(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        if not _stream_with_disconnect_watch(
+                            lambda c: _write_client(f"{len(c):x}\r\n".encode("ascii") + c + b"\r\n")
+                        ):
+                            self.close_connection = True
+                            return
                         _write_client(b"0\r\n\r\n")
                     total_s = time.monotonic() - t_req
                     if resp.status < 400:

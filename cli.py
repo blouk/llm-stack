@@ -79,6 +79,9 @@ def build_parser():
     p_sync.add_argument("--no-ctx", action="store_true", help="Skip baking num_ctx Ollama model variants")
     p_sync.add_argument("--no-opencode", action="store_true", help="Skip syncing OpenCode configuration")
     p_sync.add_argument("--config-dir", help="Custom OpenCode config directory")
+    p_sync.add_argument("--hybrid", action="store_true", help="Sync OpenCode in hybrid mode (keep cloud primary)")
+    p_sync.add_argument("--local-primary", action="store_true", help="Force llm-stack as OpenCode primary model")
+    p_sync.add_argument("--keep-default-model", action="store_true", help="Do not modify OpenCode default model")
     p_sync.add_argument("--dry-run", action="store_true", help="Preview changes without modifying models or configs")
 
     p_warm = sub.add_parser("warmup", help="Preload roles into memory")
@@ -88,9 +91,9 @@ def build_parser():
     p_test.add_argument("roles", nargs="*")
 
     p_ask = sub.add_parser("ask", help="Ask a prompt (optionally prefixed with a role, pool, or <node>/<model>)")
-    p_ask.add_argument("prompt", nargs="*", help="[role|pool] <prompt...> (defaults to auto-agent; also reads piped stdin)")
+    p_ask.add_argument("prompt", nargs="*", help="[role|pool] <prompt...> (defaults to auto; also reads piped stdin)")
 
-    p_del = sub.add_parser("delegate", help="Multi-agent demo (architect-14b -> code-fast)")
+    p_del = sub.add_parser("delegate", help="Multi-agent workflow (auto-architect -> auto-code)")
     p_del.add_argument("task", nargs="+")
 
     p_rev = sub.add_parser(
@@ -179,7 +182,7 @@ def build_parser():
     p_nrm = nsub.add_parser("remove", help="Remove a machine and close its tunnel")
     p_nrm.add_argument("name", help="Name of the machine to remove")
     p_nrm.add_argument("--keep-roles", action="store_true", help="Keep roles pointing to this machine")
-    p_nrm.add_argument("--force", action="store_true", help="Allow removing 'local'")
+    p_nrm.add_argument("--force", action="store_true", help="Allow removing the parent node (e.g. 'local')")
 
     p_nen = nsub.add_parser("enable", help="Re-enable a disabled machine")
     p_nen.add_argument("name")

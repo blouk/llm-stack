@@ -20,6 +20,10 @@ class TestCorePidGuard(unittest.TestCase):
     def test_pid_matches_interpreter_flags_and_rejects_empty_cmdline(self):
         with mock.patch("builtins.open", mock.mock_open(read_data=b"python3\x00-u\x00/opt/llm-stack/router.py\x00")):
             self.assertTrue(core._pid_matches_expected(99999, "router.py"))
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"python3\x00-W\x00ignore\x00/opt/llm-stack/router.py\x00")):
+            self.assertTrue(core._pid_matches_expected(99999, "router.py"))
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"python3\x00-c\x00print('router.py')\x00")):
+            self.assertFalse(core._pid_matches_expected(99999, "router.py"))
         with mock.patch("builtins.open", mock.mock_open(read_data=b"")):
             self.assertFalse(core._pid_matches_expected(99999, "router.py"))
         with mock.patch("builtins.open", mock.mock_open(read_data="123 (ssh) Z 1 1 1\n")):
@@ -95,6 +99,89 @@ class TestFixWorkflow(unittest.TestCase):
         )
         self.assertEqual((applied2, skipped2), (0, 1))
         self.assertEqual(out2, bad_nest)
+
+        # Tier 3: mixed tab/space dedent is rejected instead of silently corrupting indentation
+        orig_spaces = "def f():\n        x = 1\n        y = 2\n"
+        out3, applied3, skipped3 = fix._apply_search_replace_blocks(
+            orig_spaces, [("    x = 1\n    y = 2", "\tx = 1\n    y = 3")]
+        )
+        self.assertEqual((applied3, skipped3), (0, 1))
+        self.assertEqual(out3, orig_spaces)
+
+    def test_extract_file_guidance_handles_review_py_heading_and_prose(self):
+        report = (
+            "#### CRITICAL\n"
+            "### llm_stack/review.py\n"
+            "- Line 42: Worker loop bug\n"
+            "### router.py\n"
+            "Line 99 leaks a socket on error.\n"
+        )
+        rev_txt, rev_cnt = fix._extract_file_guidance(report, "llm_stack/review.py", "review.py")
+        self.assertEqual(rev_cnt, 1)
+        self.assertIn("Worker loop bug", rev_txt)
+        rtr_txt, rtr_cnt = fix._extract_file_guidance(report, "router.py", "router.py")
+        self.assertEqual(rtr_cnt, 1)
+        self.assertIn("leaks a socket", rtr_txt)
+
+    def test_cmd_fix_skips_non_utf8_preserves_mode_and_fails_over(self):
+        import stat
+        with tempfile.TemporaryDirectory() as td:
+            latin1_path = os.path.join(td, "latin.py")
+            with open(latin1_path, "wb") as f:
+                f.write(b"# caf\xe9\nx = 1\n")
+            script_path = os.path.join(td, "tool.py")
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            os.chmod(script_path, 0o755)
+
+            called_models = []
+
+            def fake_post(url, payload, timeout=420.0):
+                called_models.append(payload["model"])
+                if payload["model"] == "lou-deep":
+                    raise RuntimeError("lou offline")
+                return (
+                    {
+                        "message": {"content": "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE"},
+                        "eval_count": 10,
+                        "eval_duration": 10**8,
+                    },
+                    "local",
+                    "qwen3:8b",
+                )
+
+            cfg = {
+                "router_host": "127.0.0.1",
+                "router_port": 11400,
+                "default_backend": "local",
+                "orchestration_mode": "offload",
+                "backends": {
+                    "local": {"type": "local", "node_role": "parent", "enabled": True, "url": "http://127.0.0.1:11434"},
+                    "lou": {"type": "ssh", "node_role": "child", "enabled": True, "url": "http://127.0.0.1:11435"},
+                },
+            }
+            fake_revs = [
+                {"node": "local", "target": "chat-general", "model": "qwen3:8b", "ctx": 16384},
+                {"node": "lou", "target": "lou-deep", "model": "qwen3-coder:30b", "ctx": 16384},
+            ]
+            args = types.SimpleNamespace(
+                files=[latin1_path, script_path], from_file=None, instruction="Change x to 2", role=None,
+                deep=False, ext=None, max_chars=40000, max_tokens=None,
+                dry_run=False, patch=None, yes=True, force=False, raw=False,
+            )
+            with mock.patch.object(fix, "load_config", return_value=cfg), \
+                 mock.patch.object(fix, "http_is_up", return_value=True), \
+                 mock.patch.object(fix, "_discover_reviewers", return_value=fake_revs), \
+                 mock.patch.object(fix, "http_post_json", side_effect=fake_post):
+                fix.cmd_fix(args)
+
+            # Non-UTF-8 file left untouched; executable script updated atomically with 0755 preserved after failover
+            with open(latin1_path, "rb") as f:
+                self.assertEqual(f.read(), b"# caf\xe9\nx = 1\n")
+            with open(script_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "x = 2\n")
+            self.assertEqual(stat.S_IMODE(os.stat(script_path).st_mode), 0o755)
+            self.assertEqual(called_models, ["lou-deep", "chat-general"])
 
     def test_parse_review_report_handles_git_targets_and_no_stack_fallback(self):
         with tempfile.TemporaryDirectory() as td:
@@ -288,9 +375,10 @@ class TestModelsAndOpenCode(unittest.TestCase):
         args_auto = parser.parse_args(["auto", "--apply", "--bench"])
         self.assertTrue(args_auto.apply)
         self.assertTrue(args_auto.bench)
-        args_sync = parser.parse_args(["sync", "--auto", "--dry-run"])
+        args_sync = parser.parse_args(["sync", "--auto", "--dry-run", "--hybrid"])
         self.assertTrue(args_sync.auto)
         self.assertTrue(args_sync.dry_run)
+        self.assertTrue(args_sync.hybrid)
         args_stats = parser.parse_args(["stats", "--json", "-n", "10"])
         self.assertTrue(args_stats.json)
         self.assertEqual(args_stats.limit, 10)
@@ -338,6 +426,95 @@ class TestModelsAndOpenCode(unittest.TestCase):
                     nodes.cmd_node_add(add_args)
                 saved = core.load_config()
                 self.assertEqual(saved["backends"]["worker3"]["node_role"], "child")
+
+                # Force-removing parent promotes remaining backend to node_role='parent' (no split-brain)
+                with mock.patch.object(nodes, "stop_backend"):
+                    nodes.cmd_node_remove(types.SimpleNamespace(name="local", keep_roles=False, force=True))
+                after_rm = core.load_config()
+                new_parent = core.get_parent_backend(after_rm)
+                self.assertEqual(core.get_node_role(after_rm, new_parent), "parent")
+
+    def test_cmd_model_sync_ctx_reuses_existing_and_checks_api_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            cfg = {
+                "backends": {"local": {"type": "local", "enabled": True, "url": "http://127.0.0.1:11434"}},
+                "roles": {
+                    "reuse-role": {"backend": "local", "model": "qwen3:8b", "options": {"num_ctx": 16384}},
+                    "err-role": {"backend": "local", "model": "bad:7b", "options": {"num_ctx": 16384}},
+                },
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+
+            create_calls = []
+
+            def fake_post(url, payload, timeout=5.0):
+                if url.endswith("/api/show"):
+                    if payload["name"] == "qwen3:8b-16k":
+                        return {"parameters": "num_ctx 16384\n"}, "local", payload["name"]
+                    if payload["name"] in ("qwen3:8b", "bad:7b"):
+                        return {"parameters": ""}, "local", payload["name"]
+                    raise RuntimeError("404 not found")
+                create_calls.append(payload["model"])
+                return {"error": "invalid modelfile"}, "local", payload["model"]
+
+            args = types.SimpleNamespace(role=None, update_config=True, dry_run=False)
+            with mock.patch.object(core, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(nodes, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(nodes, "http_post_json", side_effect=fake_post):
+                nodes.cmd_model_sync_ctx(args)
+                saved = core.load_config()
+            # reuse-role reused existing qwen3:8b-16k without calling /api/create
+            self.assertEqual(saved["roles"]["reuse-role"]["model"], "qwen3:8b-16k")
+            # err-role called /api/create, saw {"error": ...}, and did NOT overwrite config
+            self.assertEqual(create_calls, ["bad:7b-16k"])
+            self.assertEqual(saved["roles"]["err-role"]["model"], "bad:7b")
+
+    def test_stream_chat_raises_on_ndjson_error_and_warmup_respects_offload(self):
+        class _FakeResp:
+            headers = {"X-LLM-Backend": "local", "X-LLM-Model": "m:7b"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def __iter__(self):
+                return iter([b'{"error": "model OOM"}\n'])
+
+        cfg_off = {
+            "router_host": "127.0.0.1",
+            "router_port": 11400,
+            "default_backend": "local",
+            "orchestration_mode": "offload",
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True, "url": "http://127.0.0.1:11434"},
+                "lou": {"type": "ssh", "node_role": "child", "enabled": True, "url": "http://127.0.0.1:11435"},
+            },
+            "roles": {
+                "chat-general": {"backend": "local", "model": "qwen3:8b"},
+                "lou-deep": {"backend": "lou", "model": "qwen3-coder:30b"},
+            },
+            "pools": {"auto": {"strategy": "smart", "targets": ["chat-general", "lou-deep"]}},
+        }
+        with mock.patch.object(chat, "_urlopen", return_value=_FakeResp()):
+            with self.assertRaises(RuntimeError) as ctx:
+                chat.stream_chat(cfg_off, "chat-general", [{"role": "user", "content": "hi"}])
+            self.assertIn("model OOM", str(ctx.exception))
+
+        warmed = []
+
+        def fake_warm_post(url, payload, timeout=180.0):
+            warmed.append(payload["model"])
+            return {}, "lou", "qwen3-coder:30b"
+
+        with mock.patch.object(chat, "load_config", return_value=cfg_off), \
+             mock.patch.object(chat, "router_is_up", return_value=True), \
+             mock.patch.object(chat, "http_post_json", side_effect=fake_warm_post):
+            chat.cmd_warmup([])
+        self.assertEqual(warmed, ["lou-deep"])
 
 
 if __name__ == "__main__":

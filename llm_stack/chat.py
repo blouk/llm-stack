@@ -1,12 +1,24 @@
 """Streaming chat, warmup, benchmark, ask, and delegate workflows."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import http.client
 import json
 import sys
 import time
 import urllib.error
 import urllib.request
 
-from .core import http_get_json, http_is_up, http_post_json, is_enabled, load_config, router_url
+from .core import (
+    _urlopen,
+    get_node_role,
+    get_orchestration_mode,
+    http_get_json,
+    http_post_json,
+    is_enabled,
+    load_config,
+    router_is_up,
+    router_url,
+)
 from .nodes import ensure_router_running
 
 # --- BENCHMARK / CHAT / DELEGATE ---
@@ -26,7 +38,7 @@ def stream_chat(cfg, role, messages, think=None):
     full_text = []
     stats = {}
     try:
-        with urllib.request.urlopen(req, timeout=600.0) as r:
+        with _urlopen(req, timeout=600.0) as r:
             backend = r.headers.get("X-LLM-Backend", "?")
             model = r.headers.get("X-LLM-Model", "?")
             print(f"\033[2m[{role} -> {backend}:{model}]\033[0m", flush=True)
@@ -34,6 +46,8 @@ def stream_chat(cfg, role, messages, think=None):
                 if not line.strip():
                     continue
                 chunk = json.loads(line.decode("utf-8"))
+                if chunk.get("error"):
+                    raise RuntimeError(f"Error from {backend}:{model}: {chunk['error']}")
                 content = chunk.get("message", {}).get("content", "")
                 if content:
                     sys.stdout.write(content)
@@ -51,6 +65,8 @@ def stream_chat(cfg, role, messages, think=None):
         raise RuntimeError(f"HTTP {exc.code} from router for '{role}': {detail or exc.reason}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Connection error to router at {rurl}: {exc.reason}") from exc
+    except (http.client.HTTPException, json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f"Stream interrupted for '{role}': {exc}") from exc
     eval_count = stats.get("eval_count", 0)
     eval_ns = stats.get("eval_duration", 0)
     if eval_count and eval_ns:
@@ -62,7 +78,7 @@ def stream_chat(cfg, role, messages, think=None):
 def cmd_test(target_roles):
     cfg = load_config()
     rurl = router_url(cfg)
-    if not http_is_up(f"{rurl}/stats") and not http_is_up(f"{rurl}/health") and not ensure_router_running(cfg):
+    if not router_is_up(rurl) and not ensure_router_running(cfg):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
     backends = cfg.get("backends", {})
@@ -126,7 +142,7 @@ def cmd_test(target_roles):
 def cmd_warmup(roles):
     cfg = load_config()
     rurl = router_url(cfg)
-    if not http_is_up(f"{rurl}/stats") and not http_is_up(f"{rurl}/health") and not ensure_router_running(cfg):
+    if not router_is_up(rurl) and not ensure_router_running(cfg):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
 
@@ -134,6 +150,7 @@ def cmd_warmup(roles):
         # Zero-swap warmup: pick at most 1 resident role per enabled backend (preferring meta-pool 'auto' targets)
         backends = cfg.get("backends", {})
         all_roles = cfg.get("roles", {})
+        orch_mode = get_orchestration_mode(cfg)
         ordered_candidates = []
         auto_pool = (cfg.get("pools") or {}).get("auto") or {}
         for t in auto_pool.get("targets", []):
@@ -149,21 +166,51 @@ def cmd_warmup(roles):
             bname = all_roles[rname].get("backend")
             binfo = backends.get(bname)
             if bname and bname not in seen_backends and binfo and is_enabled(binfo):
-                picked.append(rname)
+                picked.append((rname, bname))
                 seen_backends.add(bname)
-        roles = picked
+
+        if orch_mode == "offload":
+            child_picked = [rname for rname, bname in picked if get_node_role(cfg, bname) == "child"]
+            if child_picked:
+                print("[offload] Keeping parent GPU free; preloading child worker(s) only.")
+                roles = child_picked
+            else:
+                roles = [rname for rname, _ in picked]
+        else:
+            roles = [rname for rname, _ in picked]
+
+    if not roles:
+        print("No enabled roles to warm up.")
+        return
+
+    def _warm_one(role):
+        _, backend, model = http_post_json(
+            f"{rurl}/api/generate",
+            {"model": role, "prompt": "", "stream": False},
+            timeout=180.0,
+        )
+        return role, backend, model
 
     for role in roles:
         print(f"Preloading '{role}'...", flush=True)
+
+    if len(roles) == 1:
         try:
-            _, backend, model = http_post_json(
-                f"{rurl}/api/generate",
-                {"model": role, "prompt": "", "stream": False},
-                timeout=180.0,
-            )
+            role, backend, model = _warm_one(roles[0])
             print(f"  OK -> {backend}:{model} warm in memory.")
         except Exception as exc:
-            print(f"  ERROR on {role}: {exc}")
+            print(f"  ERROR on {roles[0]}: {exc}")
+        return
+
+    with ThreadPoolExecutor(max_workers=len(roles)) as pool:
+        futs = {pool.submit(_warm_one, role): role for role in roles}
+        for fut in as_completed(futs):
+            role = futs[fut]
+            try:
+                _, backend, model = fut.result()
+                print(f"  [{role}] OK -> {backend}:{model} warm in memory.", flush=True)
+            except Exception as exc:
+                print(f"  [{role}] ERROR: {exc}", flush=True)
 
 
 def _is_known_target(cfg, token):
@@ -236,7 +283,7 @@ def cmd_ask(role_or_tokens, prompt_parts=None):
         print("Usage: llm-stack ask [role|pool] <prompt...>  (or pipe stdin)")
         sys.exit(1)
 
-    if not http_is_up(f"{router_url(cfg)}/stats") and not http_is_up(f"{router_url(cfg)}/health") and not ensure_router_running(cfg):
+    if not router_is_up(router_url(cfg)) and not ensure_router_running(cfg):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
 
@@ -249,7 +296,7 @@ def cmd_ask(role_or_tokens, prompt_parts=None):
 
 def cmd_delegate(task_parts):
     cfg = load_config()
-    if not http_is_up(f"{router_url(cfg)}/stats") and not http_is_up(f"{router_url(cfg)}/health") and not ensure_router_running(cfg):
+    if not router_is_up(router_url(cfg)) and not ensure_router_running(cfg):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
     task = " ".join(task_parts)
@@ -268,6 +315,8 @@ def cmd_delegate(task_parts):
                 {"role": "user", "content": task},
             ],
         )
+        if not plan.strip():
+            raise RuntimeError(f"Stage 1 ({arch_target}) returned an empty plan; aborting Stage 2.")
         print(f"\n=== STAGE 2: Fast Coding Agent ({code_target}) ===")
         stream_chat(
             cfg,

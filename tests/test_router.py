@@ -453,6 +453,260 @@ class TestRouterSecurityAndFailover(unittest.TestCase):
             router._release_backend(cands[0][0])
             router._release_backend("a")
 
+    def test_vram_poller_hysteresis_protects_online_and_busy_backends(self):
+        cfg = {
+            "default_backend": "a",
+            "backends": {
+                "a": {"url": "http://127.0.0.1:11434", "enabled": True},
+            },
+        }
+        router._vram_online.clear()
+        router._vram_fail_counts.clear()
+        router._vram_loaded["a"] = {"m:7b"}
+        router._record_prefix_affinity("h2", "a", "m:7b")
+
+        # Mark 'a' online first
+        with mock.patch.object(router, "backend_get_json", return_value={"models": [{"name": "m:7b"}]}):
+            router._poll_vram_once(cfg)
+        self.assertTrue(router._vram_online["a"])
+
+        # 1 transient miss when idle must NOT evict warm VRAM or KV affinity
+        with mock.patch.object(router, "backend_get_json", return_value=None):
+            router._poll_vram_once(cfg)
+        self.assertNotIn("a", router._unhealthy_until)
+        self.assertIn("a", router._vram_loaded)
+        self.assertIsNotNone(router._lookup_prefix_affinity("h2"))
+
+        # 2nd consecutive miss when idle DOES evict
+        with mock.patch.object(router, "backend_get_json", return_value=None):
+            router._poll_vram_once(cfg)
+        self.assertIn("a", router._unhealthy_until)
+        self.assertNotIn("a", router._vram_loaded)
+
+        # Recover 'a', then simulate an active in-flight request: 2 misses still protect it, 3rd evicts
+        with mock.patch.object(router, "backend_get_json", return_value={"models": [{"name": "m:7b"}]}):
+            router._poll_vram_once(cfg)
+        router._acquire_backend("a")
+        try:
+            with mock.patch.object(router, "backend_get_json", return_value=None):
+                router._poll_vram_once(cfg)
+                router._poll_vram_once(cfg)
+                self.assertNotIn("a", router._unhealthy_until)
+                router._poll_vram_once(cfg)
+                self.assertIn("a", router._unhealthy_until)
+        finally:
+            router._release_backend("a")
+
+    def test_sticky_wait_timeout_reranks_candidates_with_fresh_state(self):
+        cfg = {
+            "default_backend": "a",
+            "backends": {
+                "a": {"url": "http://127.0.0.1:11434", "enabled": True, "max_concurrency": 1},
+                "b": {"url": "http://127.0.0.1:11435", "enabled": True, "max_concurrency": 1},
+                "c": {"url": "http://127.0.0.1:11436", "enabled": True, "max_concurrency": 1},
+            },
+            "roles": {
+                "ra": {"backend": "a", "model": "m:7b", "options": {"num_ctx": 16384}},
+                "rb": {"backend": "b", "model": "m:7b", "options": {"num_ctx": 16384}},
+                "rc": {"backend": "c", "model": "m:7b", "options": {"num_ctx": 16384}},
+            },
+            "pools": {
+                "auto": {"strategy": "smart", "targets": ["ra", "rb", "rc"]},
+            },
+        }
+        req_info = router._inspect_request({"messages": [{"role": "user", "content": "sticky timeout test"}]})
+        router._record_prefix_affinity(req_info["prefix_hash"], "a", "m:7b")
+        router._acquire_backend("a")
+
+        # While waiting for 'a' to free up, 'b' goes unhealthy -> timeout re-rank must pick 'c', not stale 'b'
+        def _fail_b_mid_wait():
+            time.sleep(0.05)
+            router._mark_unhealthy("b", cooldown=30.0)
+
+        threading.Thread(target=_fail_b_mid_wait, daemon=True).start()
+        with mock.patch.object(router, "STICKY_WAIT_SECONDS", 0.15):
+            cands, _, _, sticky_waited, err = router._resolve_and_acquire_first(cfg, "auto", req_info=req_info)
+        try:
+            self.assertIsNone(err)
+            self.assertFalse(sticky_waited)
+            self.assertEqual(cands[0][0], "c")
+        finally:
+            router._release_backend(cands[0][0])
+            router._release_backend("a")
+
+    def test_content_length_truncation_and_direct_5xx_mark_unhealthy(self):
+        # Upstream A sends Content-Length: 500 then closes after 10 bytes
+        trunc_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        trunc_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        trunc_srv.bind(("127.0.0.1", 0))
+        trunc_port = trunc_srv.getsockname()[1]
+        trunc_srv.listen(4)
+        stop_trunc = threading.Event()
+
+        def _serve_trunc():
+            trunc_srv.settimeout(0.2)
+            while not stop_trunc.is_set():
+                try:
+                    c, _ = trunc_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    c.recv(4096)
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"partial\"")
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+
+        class Err500(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                data = b'{"error":"internal"}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv_500 = ThreadingHTTPServer(("127.0.0.1", 0), Err500)
+        r_srv = router._RouterServer(("127.0.0.1", 0), router.RouterHandler)
+        cfg = {
+            "default_backend": "a",
+            "backends": {
+                "a": {"url": f"http://127.0.0.1:{trunc_port}", "enabled": True},
+                "b": {"url": f"http://127.0.0.1:{srv_500.server_address[1]}", "enabled": True},
+            },
+            "roles": {
+                "ra": {"backend": "a", "model": "m:7b"},
+                "rb": {"backend": "b", "model": "m:7b"},
+            },
+        }
+        threading.Thread(target=_serve_trunc, daemon=True).start()
+        threading.Thread(target=srv_500.serve_forever, daemon=True).start()
+        threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(router, "load_config", return_value=cfg):
+                # 1. Truncated Content-Length marks 'a' unhealthy and does not mark VRAM warm
+                conn = http.client.HTTPConnection("127.0.0.1", r_srv.server_address[1], timeout=5)
+                conn.request("POST", "/api/chat", body=b'{"model":"ra"}', headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                try:
+                    resp.read()
+                except http.client.IncompleteRead:
+                    pass
+                conn.close()
+                self.assertIn("a", router._unhealthy_until)
+                self.assertNotIn("a", router._vram_loaded)
+
+                # 2. Direct role HTTP 500 marks 'b' unhealthy
+                conn = http.client.HTTPConnection("127.0.0.1", r_srv.server_address[1], timeout=5)
+                conn.request("POST", "/api/chat", body=b'{"model":"rb"}', headers={"Content-Type": "application/json"})
+                resp2 = conn.getresponse()
+                resp2.read()
+                conn.close()
+                self.assertEqual(resp2.status, 500)
+                self.assertIn("b", router._unhealthy_until)
+        finally:
+            stop_trunc.set()
+            trunc_srv.close()
+            r_srv.shutdown()
+            r_srv.server_close()
+            srv_500.shutdown()
+            srv_500.server_close()
+
+    def test_streaming_client_disconnect_aborts_blocked_upstream_mid_stream(self):
+        first_chunk_sent = threading.Event()
+        upstream_aborted = threading.Event()
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        up_port = srv.getsockname()[1]
+        srv.listen(2)
+
+        def _serve_slow_stream():
+            try:
+                c, _ = srv.accept()
+                # Read full HTTP request (headers + body) so subsequent recv(1) strictly waits for FIN/EOF
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    part = c.recv(4096)
+                    if not part:
+                        break
+                    buf += part
+                hdr_raw, _, rest = buf.partition(b"\r\n\r\n")
+                clen = 0
+                for hline in hdr_raw.decode("latin-1").splitlines()[1:]:
+                    if hline.lower().startswith("content-length:"):
+                        clen = int(hline.split(":", 1)[1].strip())
+                while len(rest) < clen:
+                    part = c.recv(4096)
+                    if not part:
+                        break
+                    rest += part
+                chunk1 = b'{"message":{"content":"hi"}}\n'
+                c.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    + f"{len(chunk1):x}\r\n".encode()
+                    + chunk1
+                    + b"\r\n"
+                )
+                first_chunk_sent.set()
+                # Stall mid-stream waiting for upstream abort when router closes upstream socket
+                c.settimeout(3.0)
+                try:
+                    if c.recv(1) == b"":
+                        upstream_aborted.set()
+                except OSError:
+                    upstream_aborted.set()
+                c.close()
+            except OSError:
+                pass
+
+        r_srv = router._RouterServer(("127.0.0.1", 0), router.RouterHandler)
+        cfg = {
+            "default_backend": "a",
+            "backends": {"a": {"url": f"http://127.0.0.1:{up_port}", "enabled": True}},
+            "roles": {"ra": {"backend": "a", "model": "m:7b"}},
+        }
+        threading.Thread(target=_serve_slow_stream, daemon=True).start()
+        threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(router, "load_config", return_value=cfg):
+                conn = http.client.HTTPConnection("127.0.0.1", r_srv.server_address[1], timeout=5)
+                conn.request("POST", "/api/chat", body=b'{"model":"ra","stream":true}', headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                self.assertTrue(first_chunk_sent.wait(timeout=2.0))
+                self.assertTrue(resp.read1(256))
+                # Client disconnects mid-stream while upstream is stalled between chunks (close both resp and conn to release socket fd)
+                resp.close()
+                conn.close()
+                self.assertTrue(upstream_aborted.wait(timeout=2.0))
+                deadline = time.monotonic() + 1.0
+                while router._in_flight.get("a", 0) != 0 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(router._in_flight.get("a", 0), 0)
+                self.assertNotIn("a", router._unhealthy_until)
+        finally:
+            srv.close()
+            r_srv.shutdown()
+            r_srv.server_close()
+
+    def test_watchdog_skips_spawn_when_pidfile_process_is_already_alive(self):
+        binfo = {"type": "ssh", "ssh_host": "remote1", "local_port": 19999, "remote_port": 11434}
+        with mock.patch.object(router, "_tcp_port_open", return_value=False), \
+             mock.patch.object(router, "read_pidfile_alive", return_value=12345), \
+             mock.patch.object(router.subprocess, "Popen") as m_popen:
+            ok = router._ensure_ssh_tunnel("remote1", binfo)
+        self.assertFalse(ok)
+        self.assertEqual(m_popen.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

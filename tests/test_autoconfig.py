@@ -179,6 +179,110 @@ class TestHardwareAutoConfig(unittest.TestCase):
         self.assertEqual(roles["chat-general"]["backend"], "local")
         self.assertEqual(roles["big-child-deep"]["backend"], "big-child")
 
+    def test_probe_node_models_does_not_prefer_oversized_baked_ctx(self):
+        tags = {
+            "models": [
+                {"name": "qwen2.5-coder:7b", "size": 4_500_000_000},
+                {"name": "qwen2.5-coder:7b-32k", "size": 4_500_000_000},
+            ]
+        }
+        hw_6gb = {"gpu": "RX 5600 XT", "vram_gb": 6.0, "ram_gb": 16.0, "gpu_vendor": "amd"}
+
+        def fake_post(url, payload, timeout=4.0):
+            params = "num_ctx 32768\n" if payload["name"].endswith("-32k") else ""
+            return {"details": {}, "capabilities": ["tools"], "parameters": params}, "lou", payload["name"]
+
+        with mock.patch.object(autoconfig, "http_get_json", return_value=tags), \
+             mock.patch.object(autoconfig, "http_post_json", side_effect=fake_post):
+            models = autoconfig.probe_node_models("http://127.0.0.1:11435", bench=False, hw=hw_6gb)
+        self.assertEqual(len(models), 1)
+        # On 6 GB VRAM (rec_ctx=8192), unbaked base model must beat oversized 32k baked clone
+        self.assertEqual(models[0]["name"], "qwen2.5-coder:7b")
+
+    def test_unprobed_http_backend_gets_16k_and_deep_classification(self):
+        cfg = {
+            "default_backend": "local",
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True},
+                "lan-box": {"type": "http", "node_role": "child", "enabled": True, "url": "http://10.0.0.9:11434"},
+            },
+        }
+        reports = {
+            "local": {
+                "hw": {"gpu": "RTX 3060 Ti", "vram_gb": 8.0, "ram_gb": 16.0, "gpu_vendor": "nvidia"},
+                "models": [
+                    {"name": "qwen3:8b", "size_gb": 4.9, "params_b": 8.2, "has_tools": True, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+            "lan-box": {
+                "hw": {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"},
+                "models": [
+                    {"name": "qwen3-coder:30b", "size_gb": 17.5, "params_b": 30.5, "has_tools": True, "is_coder": True, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+        }
+        roles, pools, _, _ = autoconfig.build_recommended_config(cfg, reports, zero_swap=True)
+        self.assertIn("lan-box-deep", roles)
+        self.assertEqual(roles["lan-box-deep"]["options"]["num_ctx"], 16384)
+        self.assertEqual(pools["auto-architect"]["targets"][0], "lan-box-deep")
+
+    def test_cmd_auto_apply_preserves_offline_nodes_and_prunes_stale_auto_roles(self):
+        import json, os, tempfile, types
+        from llm_stack import core
+
+        initial = {
+            "default_backend": "local",
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True, "url": "http://127.0.0.1:11434"},
+                "lou": {"type": "ssh", "node_role": "child", "enabled": True, "url": "http://127.0.0.1:11435"},
+                "nwi": {"type": "ssh", "node_role": "child", "enabled": True, "url": "http://127.0.0.1:11436"},
+            },
+            "roles": {
+                "chat-general": {"backend": "local", "model": "qwen3:8b", "tier": "agent", "options": {"num_ctx": 16384}},
+                "lou-coder": {"backend": "lou", "model": "qwen2.5-coder:7b", "tier": "coder", "options": {"num_ctx": 8192}},
+                "lou-custom": {"backend": "lou", "model": "custom:latest", "options": {"num_ctx": 8192}},
+                "nwi-deep": {"backend": "nwi", "model": "glm-4.7-flash:16k", "tier": "deep", "options": {"num_ctx": 16384}},
+            },
+            "pools": {
+                "auto": {"strategy": "smart", "targets": ["chat-general", "lou-coder", "nwi-deep"]},
+                "auto-architect": {"strategy": "failover", "targets": ["nwi-deep", "chat-general"]},
+            },
+        }
+        # nwi is offline; lou upgraded RAM to 32 GB and now has 30B model
+        reports = {
+            "local": {
+                "hw": {"gpu": "RTX 3060 Ti", "vram_gb": 8.0, "ram_gb": 16.0, "gpu_vendor": "nvidia"},
+                "models": [
+                    {"name": "qwen3:8b", "size_gb": 4.9, "params_b": 8.2, "has_tools": True, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+            "lou": {
+                "hw": {"gpu": "RX 5600 XT", "vram_gb": 6.0, "ram_gb": 32.0, "gpu_vendor": "amd"},
+                "models": [
+                    {"name": "qwen3-coder:30b", "size_gb": 17.5, "params_b": 30.5, "has_tools": True, "is_coder": True, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(initial, f)
+            args = types.SimpleNamespace(apply=True, replace=False, bench=False, multi_model=False)
+            with mock.patch.object(core, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(autoconfig, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(autoconfig, "probe_cluster", return_value=reports):
+                ok = autoconfig.cmd_auto(args)
+                saved = core.load_config()
+            self.assertTrue(ok)
+            # Stale auto role 'lou-coder' replaced by 'lou-deep'; custom role 'lou-custom' preserved
+            self.assertNotIn("lou-coder", saved["roles"])
+            self.assertIn("lou-deep", saved["roles"])
+            self.assertIn("lou-custom", saved["roles"])
+            # Offline node 'nwi-deep' preserved in roles AND auto* pools
+            self.assertIn("nwi-deep", saved["roles"])
+            self.assertIn("nwi-deep", saved["pools"]["auto"]["targets"])
+            self.assertIn("nwi-deep", saved["pools"]["auto-architect"]["targets"])
+
 
 if __name__ == "__main__":
     unittest.main()
