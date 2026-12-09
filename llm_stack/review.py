@@ -1205,7 +1205,7 @@ def cmd_review(args):
 
     cfg = load_config()
     rurl = router_url(cfg)
-    if not http_is_up(f"{rurl}/health"):
+    if not http_is_up(f"{rurl}/stats") and not http_is_up(f"{rurl}/health"):
         if not ensure_router_running(cfg):
             print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
             sys.exit(1)
@@ -1352,6 +1352,7 @@ def cmd_review(args):
         }
 
     results = []
+    failed_nodes = set()
     if not chunked_mode:
         single_chunk = chunks[0]
         tasks = []
@@ -1390,6 +1391,7 @@ def cmd_review(args):
                     except RequestCancelled:
                         pass
                     except Exception as exc:
+                        failed_nodes.add(rev["node"])
                         print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
         except KeyboardInterrupt:
             global_cancel.set()
@@ -1577,6 +1579,7 @@ def cmd_review(args):
                                     pending.append(job)
                                     requeued = True
                                 # Retire a failing/timed-out worker if other healthy workers remain
+                                failed_nodes.add(my_node)
                                 if active_threads[0] > 1:
                                     active_threads[0] -= 1
                                     decremented = True
@@ -1648,25 +1651,33 @@ def cmd_review(args):
         final_report = raw_report
 
     if len(results) >= 2 and not args.no_synth:
+        best_by_target = {}
+        for r in results:
+            prev = best_by_target.get(r["target"])
+            if prev is None or r["tps"] > prev["tps"]:
+                best_by_target[r["target"]] = r
+
+        ranked_reviewers = sorted(
+            best_by_target.values(),
+            key=lambda r: (r["node"] not in failed_nodes, r.get("ctx", 8192) >= 16384, r["tps"]),
+            reverse=True,
+        )
+
+        synth_candidates = []
         synth_override = getattr(args, "synth_role", None)
         if synth_override:
             s_node, s_model, s_ctx, s_en = _resolve_target_meta(cfg, synth_override)
             if not s_en:
                 print(f"[warn] --synth-role '{synth_override}' is disabled; falling back to fastest reviewer.")
-                synth_override = None
             else:
-                synth_rev = {"node": s_node, "target": synth_override, "model": s_model, "ctx": s_ctx}
-        if not synth_override:
-            # Prefer a synthesizer with >=16k context among the fastest responsive nodes
-            best_by_target = {}
-            for r in results:
-                prev = best_by_target.get(r["target"])
-                if prev is None or r["tps"] > prev["tps"]:
-                    best_by_target[r["target"]] = r
-            synth_rev = max(
-                best_by_target.values(),
-                key=lambda r: (r.get("ctx", 8192) >= 16384, r["tps"]),
-            )
+                synth_candidates.append({"node": s_node, "target": synth_override, "model": s_model, "ctx": s_ctx})
+        seen_synth = {(c["node"], c["target"]) for c in synth_candidates}
+        for r in ranked_reviewers:
+            key = (r["node"], r["target"])
+            if key not in seen_synth:
+                seen_synth.add(key)
+                synth_candidates.append(r)
+
         findings_blocks = []
         if static_by_file:
             static_all = [fl for flines in static_by_file.values() for fl in flines[:10]]
@@ -1680,25 +1691,41 @@ def cmd_review(args):
             for r in results
         )
         synth_title = "CHUNKED SYNTHESIS" if chunked_mode else "MULTI-NODE SYNTHESIS"
-        gt_budget = max(2500, min(6000, int(max(2048, synth_rev.get("ctx", 8192) - 4000) * 1.2)))
-        ground_truth = _build_ground_truth_context(items, findings_blocks, max_chars=gt_budget)
-        print(
-            f"\n================ {synth_title} (via {synth_rev['node']} / {synth_rev['target']}) ================",
-            flush=True,
-        )
-        try:
-            synth_raw = _synthesize_findings(
-                cfg,
-                synth_rev,
-                findings_blocks,
-                omitted_rule,
-                ground_truth=ground_truth,
-                stream_final=False,
+
+        synth_succeeded = False
+        last_exc = None
+        for idx_s, synth_rev in enumerate(synth_candidates):
+            gt_budget = max(2500, min(6000, int(max(2048, synth_rev.get("ctx", 8192) - 4000) * 1.2)))
+            ground_truth = _build_ground_truth_context(items, findings_blocks, max_chars=gt_budget)
+            print(
+                f"\n================ {synth_title} (via {synth_rev['node']} / {synth_rev['target']}) ================",
+                flush=True,
             )
-            final_report = _filter_review_noise(synth_raw, items)
-            print(final_report)
-        except Exception as exc:
-            print(f"[warn] Synthesis failed ({exc}); falling back to raw chunk findings.")
+            try:
+                synth_raw = _synthesize_findings(
+                    cfg,
+                    synth_rev,
+                    findings_blocks,
+                    omitted_rule,
+                    ground_truth=ground_truth,
+                    stream_final=False,
+                )
+                final_report = _filter_review_noise(synth_raw, items)
+                print(final_report)
+                synth_succeeded = True
+                break
+            except Exception as exc:
+                last_exc = exc
+                if idx_s + 1 < len(synth_candidates):
+                    nxt = synth_candidates[idx_s + 1]
+                    print(
+                        f"[warn] Synthesis on {synth_rev['node']} failed ({exc}); "
+                        f"failing over to {nxt['node']} ({nxt['target']})...",
+                        flush=True,
+                    )
+
+        if not synth_succeeded:
+            print(f"[warn] Synthesis failed ({last_exc}); falling back to raw chunk findings.")
             if not args.raw:
                 for res in results:
                     header = f"\n================ {res['node'].upper()} : {res['lens']} ({res['model']}) ================"

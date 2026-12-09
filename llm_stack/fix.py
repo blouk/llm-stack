@@ -356,7 +356,7 @@ def _resolve_fix_files(targets, exts=None, base_dir=None):
 def cmd_fix(args):
     cfg = load_config()
     rurl = router_url(cfg)
-    if not http_is_up(f"{rurl}/health"):
+    if not http_is_up(f"{rurl}/stats") and not http_is_up(f"{rurl}/health"):
         if not ensure_router_running(cfg):
             print(f"Error: router is not running at {rurl}. Run 'llm-stack start'.")
             sys.exit(1)

@@ -3,7 +3,10 @@
 import http.client
 import io
 import json
+import socket
+import struct
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -281,6 +284,174 @@ class TestRouterSecurityAndFailover(unittest.TestCase):
             for s in (r_srv, srv_a, srv_b):
                 s.shutdown()
                 s.server_close()
+
+    def test_upstream_tcp_reset_before_headers_triggers_pool_failover(self):
+        """Simulate a remote node/SSH tunnel dying mid-request before headers -> seamless failover to healthy peer."""
+        # Backend A: raw socket that accepts and immediately sends TCP RST (or closes without response)
+        rst_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        rst_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        rst_srv.bind(("127.0.0.1", 0))
+        rst_port = rst_srv.getsockname()[1]
+        rst_srv.listen(4)
+        stop_rst = threading.Event()
+
+        def _accept_and_reset():
+            rst_srv.settimeout(0.2)
+            while not stop_rst.is_set():
+                try:
+                    c, _ = rst_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    c.recv(4096)
+                    # Force TCP RST with SO_LINGER(1, 0) to trigger ConnectionResetError on upstream read
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+
+        class HealthyB(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                data = json.dumps({"message": {"content": "rescued-by-b"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv_b = ThreadingHTTPServer(("127.0.0.1", 0), HealthyB)
+        r_srv = router._RouterServer(("127.0.0.1", 0), router.RouterHandler)
+        cfg = {
+            "default_backend": "a",
+            "backends": {
+                "a": {"url": f"http://127.0.0.1:{rst_port}", "enabled": True, "max_concurrency": 1},
+                "b": {"url": f"http://127.0.0.1:{srv_b.server_address[1]}", "enabled": True, "max_concurrency": 1},
+            },
+            "roles": {
+                "ra": {"backend": "a", "model": "m:7b", "options": {"num_ctx": 16384}},
+                "rb": {"backend": "b", "model": "m:7b", "options": {"num_ctx": 16384}},
+            },
+            "pools": {
+                "auto": {"strategy": "smart", "targets": ["ra", "rb"]},
+            },
+        }
+        router._vram_loaded["a"] = {"m:7b"}
+        router._record_prefix_affinity("sess1", "a", "m:7b")
+
+        threading.Thread(target=_accept_and_reset, daemon=True).start()
+        threading.Thread(target=srv_b.serve_forever, daemon=True).start()
+        threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(router, "load_config", return_value=cfg):
+                conn = http.client.HTTPConnection("127.0.0.1", r_srv.server_address[1], timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/chat",
+                    body=b'{"model":"auto","messages":[{"role":"user","content":"hello"}]}',
+                    headers={"Content-Type": "application/json", "X-Session-Id": "sess1"},
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode())
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("X-LLM-Backend"), "b")
+                self.assertEqual(body["message"]["content"], "rescued-by-b")
+                # Disconnected node 'a' must now be cooling down with stale VRAM & affinity purged
+                self.assertIn("a", router._unhealthy_until)
+                self.assertNotIn("a", router._vram_loaded)
+                # Next request resolves straight to 'b' without touching 'a'
+                cands, _, _ = router.resolve_candidates(cfg, "auto")
+                self.assertEqual(cands[0][0], "b")
+        finally:
+            stop_rst.set()
+            rst_srv.close()
+            r_srv.shutdown()
+            r_srv.server_close()
+            srv_b.shutdown()
+            srv_b.server_close()
+
+    def test_vram_poller_marks_disconnected_node_unhealthy_and_recovers(self):
+        cfg = {
+            "default_backend": "a",
+            "backends": {
+                "a": {"url": "http://127.0.0.1:11434", "enabled": True},
+                "b": {"url": "http://127.0.0.1:11435", "enabled": True},
+            },
+            "roles": {
+                "ra": {"backend": "a", "model": "m:7b"},
+                "rb": {"backend": "b", "model": "m:7b"},
+            },
+            "pools": {
+                "p-fail": {"strategy": "failover", "targets": ["ra", "rb"]},
+            },
+        }
+        router._vram_online.clear()
+        router._vram_loaded["a"] = {"m:7b"}
+        router._record_prefix_affinity("h1", "a", "m:7b")
+
+        # Poll 1: 'a' drops offline while 'b' stays online
+        def fake_get(url, path, timeout=1.5, quiet=False):
+            return {"models": [{"name": "m:7b"}]} if "11435" in url else None
+
+        with mock.patch.object(router, "backend_get_json", side_effect=fake_get):
+            router._poll_vram_once(cfg)
+        self.assertIn("a", router._unhealthy_until)
+        self.assertNotIn("a", router._vram_loaded)
+        self.assertIsNone(router._lookup_prefix_affinity("h1"))
+        cands, _, _ = router.resolve_candidates(cfg, "p-fail")
+        self.assertEqual(cands[0][0], "b")
+
+        # Poll 2: 'a' comes back online -> immediately healthy again
+        with mock.patch.object(router, "backend_get_json", return_value={"models": [{"name": "m:7b"}]}):
+            router._poll_vram_once(cfg)
+        self.assertNotIn("a", router._unhealthy_until)
+        cands2, _, _ = router.resolve_candidates(cfg, "p-fail")
+        self.assertEqual(cands2[0][0], "a")
+
+    def test_sticky_wait_aborts_immediately_when_node_becomes_unhealthy(self):
+        cfg = {
+            "default_backend": "a",
+            "backends": {
+                "a": {"url": "http://127.0.0.1:11434", "enabled": True, "max_concurrency": 1},
+                "b": {"url": "http://127.0.0.1:11435", "enabled": True, "max_concurrency": 1},
+            },
+            "roles": {
+                "ra": {"backend": "a", "model": "m:7b", "options": {"num_ctx": 16384}},
+                "rb": {"backend": "b", "model": "m:7b", "options": {"num_ctx": 16384}},
+            },
+            "pools": {
+                "auto": {"strategy": "smart", "targets": ["ra", "rb"]},
+            },
+        }
+        req_info = router._inspect_request({"messages": [{"role": "user", "content": "hello world"}]})
+        router._record_prefix_affinity(req_info["prefix_hash"], "a", "m:7b")
+        router._acquire_backend("a")
+
+        def _kill_a_soon():
+            time.sleep(0.06)
+            router._mark_unhealthy("a")
+
+        t = threading.Thread(target=_kill_a_soon, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        cands, _, _, sticky_waited, err = router._resolve_and_acquire_first(cfg, "auto", req_info=req_info)
+        elapsed = time.monotonic() - t0
+        try:
+            self.assertIsNone(err)
+            self.assertFalse(sticky_waited)
+            self.assertEqual(cands[0][0], "b")
+            self.assertLess(elapsed, 0.5)
+        finally:
+            router._release_backend(cands[0][0])
+            router._release_backend("a")
 
 
 if __name__ == "__main__":

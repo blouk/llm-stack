@@ -28,6 +28,7 @@ from .core import (
     http_post_json,
     is_enabled,
     load_config,
+    router_is_up,
     router_url,
     save_config,
     stop_pidfile,
@@ -134,10 +135,13 @@ def start_backend(name, binfo):
             )
         with open(os.path.join(RUN_DIR, f"tunnel-{name}.pid"), "w", encoding="utf-8") as pf:
             pf.write(str(proc.pid))
-        if wait_http(f"{url}/api/version", max_tries=20):
+        if wait_http(f"{url}/api/version", max_tries=12, interval=0.5, proc=proc):
             print(f"[{name}] OK -> {url} (via SSH {ssh_host})")
             return True
-        print(f"[{name}] WARNING: tunnel opened but remote service did not respond at {url} (see {log_path})")
+        if proc.poll() is not None:
+            print(f"[{name}] WARNING: SSH tunnel exited immediately (code {proc.returncode}; see {log_path})")
+        else:
+            print(f"[{name}] WARNING: tunnel opened but remote service did not respond at {url} (see {log_path})")
         return False
 
     # type == "http"
@@ -165,7 +169,7 @@ def stop_backend(name, binfo):
 def start_router(cfg):
     ensure_dirs()
     rurl = router_url(cfg)
-    if http_is_up(f"{rurl}/health"):
+    if router_is_up(rurl):
         print(f"[router] Router already running at {rurl}")
         return True
     print(f"[router] Starting unified router at {rurl}...")
@@ -180,7 +184,7 @@ def start_router(cfg):
         )
     with open(os.path.join(RUN_DIR, "router.pid"), "w", encoding="utf-8") as pf:
         pf.write(str(proc.pid))
-    if wait_http(f"{rurl}/health", max_tries=20):
+    if wait_http(f"{rurl}/stats", max_tries=20, interval=0.3, proc=proc):
         print(f"[router] OK -> {rurl} (OpenAI: /v1 | Ollama: /api)")
         return True
     print(f"[router] ERROR: router did not respond (see {log_path})")
@@ -192,7 +196,7 @@ def ensure_router_running(cfg=None, quiet=False):
     if cfg is None:
         cfg = load_config()
     rurl = router_url(cfg)
-    if http_is_up(f"{rurl}/health"):
+    if router_is_up(rurl):
         return True
     if not quiet:
         print(f"[auto-start] Router not running at {rurl}; starting llm-stack...")
@@ -237,7 +241,7 @@ def cmd_stop():
 def cmd_status():
     cfg = load_config()
     rurl = router_url(cfg)
-    r_up = http_is_up(f"{rurl}/health")
+    r_up = router_is_up(rurl)
 
     print("=== LLM STACK STATUS ===")
     print(f"Router API ({rurl}) : {'UP' if r_up else 'DOWN'}")
@@ -257,7 +261,7 @@ def cmd_status():
             continue
 
         tags = http_get_json(f"{url}/api/tags")
-        ps = http_get_json(f"{url}/api/ps")
+        ps = http_get_json(f"{url}/api/ps") if tags is not None else None
         up_lbl = "UP" if tags is not None else "DOWN"
         print(f"--- {name} [{btype} | {up_lbl}] ({url}) ---")
         if desc:
@@ -373,7 +377,7 @@ def cmd_node_add(args):
     save_config(cfg)
     print(f"Node '{name}' added to {CONFIG_PATH} -> {entry['url']}")
 
-    if http_is_up(f"{router_url(cfg)}/health") or args.connect:
+    if router_is_up(router_url(cfg)) or args.connect:
         ok = start_backend(name, entry)
         if ok:
             tags = http_get_json(f"{entry['url']}/api/tags")
@@ -440,7 +444,7 @@ def cmd_node_toggle(name, enable):
 
     if enable:
         print(f"Node '{name}' enabled.")
-        if http_is_up(f"{router_url(cfg)}/health"):
+        if router_is_up(router_url(cfg)):
             start_backend(name, backends[name])
     else:
         stop_backend(name, backends[name])
@@ -673,6 +677,7 @@ def cmd_model_sync_ctx(args):
 
     created = 0
     updated_cfg = False
+    offline_backends = set()
     for rname in target_roles:
         if rname not in roles:
             print(f"[skip] Unknown role '{rname}'")
@@ -691,10 +696,15 @@ def cmd_model_sync_ctx(args):
         ctx = int(ctx)
         base_model = rinfo["model"]
         burl = binfo["url"].rstrip("/")
+        if bname in offline_backends:
+            print(f"[skip] {rname} ({bname}:{base_model}): backend offline")
+            continue
 
         try:
             show, _, _ = http_post_json(f"{burl}/api/show", {"name": base_model}, timeout=5.0)
         except Exception as exc:
+            if not http_is_up(f"{burl}/api/version", timeout=1.0):
+                offline_backends.add(bname)
             print(f"[skip] {rname} ({bname}:{base_model}): backend unreachable or model missing ({exc})")
             continue
 
@@ -801,12 +811,14 @@ def cmd_doctor(fix=False):
     # 2. Per-node Ollama engine flags
     print("\n--- Node Engine Audit (Flash Attention, KV Cache q8_0, Keep-Alive) ---")
     needs_systemd_tip = []
+    offline_backends = set()
     for bname, binfo in cfg.get("backends", {}).items():
         if not is_enabled(binfo):
             print(f"  [skip] {bname:12s} disabled")
             continue
         online = http_is_up(f"{binfo['url']}/api/version")
         if not online:
+            offline_backends.add(bname)
             print(f"  [ERR]  {bname:12s} offline ({binfo['url']})")
             continue
         env_map = _probe_ollama_env(binfo)
@@ -875,6 +887,9 @@ def cmd_doctor(fix=False):
             continue
         target_ctx = (rinfo.get("options") or {}).get("num_ctx")
         if not target_ctx:
+            continue
+        if bname in offline_backends:
+            print(f"  [skip] {rname:16s} ({bname} offline)")
             continue
         try:
             show, _, _ = http_post_json(f"{binfo['url'].rstrip('/')}/api/show", {"name": rinfo["model"]}, timeout=3.0)

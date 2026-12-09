@@ -139,6 +139,7 @@ def build_ssh_tunnel_cmd(binfo):
         tool_lbl = "SSH"
     cmd += [
         "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
         "-o", "ExitOnForwardFailure=yes",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=2",
@@ -173,8 +174,18 @@ def http_is_up(url, timeout=1.5):
         return False
 
 
-def wait_http(url, max_tries=25, interval=0.5):
+def router_is_up(rurl, timeout=1.5):
+    """Fast local liveness check for the router (uses /stats so offline remote backends never cause false DOWN)."""
+    base = rurl.rstrip("/")
+    if http_is_up(f"{base}/stats", timeout=timeout):
+        return True
+    return http_is_up(f"{base}/health", timeout=timeout)
+
+
+def wait_http(url, max_tries=25, interval=0.5, proc=None):
     for _ in range(max_tries):
+        if proc is not None and proc.poll() is not None:
+            return False
         if http_is_up(url):
             return True
         time.sleep(interval)

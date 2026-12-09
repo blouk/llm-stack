@@ -25,6 +25,21 @@ class TestCorePidGuard(unittest.TestCase):
         with mock.patch("builtins.open", mock.mock_open(read_data="123 (ssh) Z 1 1 1\n")):
             self.assertTrue(core._is_zombie_pid(123))
 
+    def test_wait_http_aborts_on_exited_proc_and_router_is_up_checks_stats_first(self):
+        dead_proc = types.SimpleNamespace(poll=lambda: 255)
+        with mock.patch.object(core, "http_is_up") as m_up:
+            self.assertFalse(core.wait_http("http://127.0.0.1:11436/api/version", max_tries=10, interval=1.0, proc=dead_proc))
+            self.assertEqual(m_up.call_count, 0)
+
+        called = []
+        def fake_up(url, timeout=1.5):
+            called.append(url)
+            return url.endswith("/stats")
+
+        with mock.patch.object(core, "http_is_up", side_effect=fake_up):
+            self.assertTrue(core.router_is_up("http://127.0.0.1:11400"))
+        self.assertEqual(called, ["http://127.0.0.1:11400/stats"])
+
     def test_stop_pidfile_does_not_kill_unrelated_process(self):
         with tempfile.TemporaryDirectory() as td:
             orig_run = core.RUN_DIR

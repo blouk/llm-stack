@@ -376,6 +376,52 @@ class TestReviewStragglerRescue(unittest.TestCase):
         # Every chunk was completed at most once by fast-node (no duplicate re-queue)
         self.assertTrue(all(cnt == 1 for cnt in call_counts.values()), f"Unexpected duplicate counts: {call_counts}")
 
+    def test_synthesis_skips_disconnected_retired_node_and_uses_healthy_peer(self):
+        lou_calls = [0]
+        synth_models = []
+
+        def fake_post(url, payload, timeout=240.0, cancel_event=None):
+            sys_msg = payload["messages"][0]["content"]
+            model = payload["model"]
+            if "skeptical lead developer" in sys_msg:
+                synth_models.append(model)
+                if model == "lou-deep":
+                    raise RuntimeError("lou disconnected")
+                return ({"message": {"content": "No concrete bugs were found."}, "eval_count": 6, "eval_duration": 10**8}, "local", "m")
+            if model == "lou-deep":
+                lou_calls[0] += 1
+                if lou_calls[0] == 1:
+                    # Lou succeeds very fast on first chunk, then disconnects on second chunk
+                    return ({"message": {"content": "No concrete bugs found."}, "eval_count": 100, "eval_duration": 10**8}, "lou", "m")
+                raise RuntimeError("lou SSH tunnel dropped")
+            time.sleep(0.03)
+            return ({"message": {"content": "No concrete bugs found."}, "eval_count": 10, "eval_duration": 10**8}, "local", "m")
+
+        fake_reviewers = [
+            {"node": "local", "target": "chat-general", "model": "m", "ctx": 16384},
+            {"node": "lou", "target": "lou-deep", "model": "m", "ctx": 16384},
+        ]
+        args = types.SimpleNamespace(
+            diff=False, branch=None, commit=None, files=["cli.py"], ext=None,
+            list_files=False, chunk_size=4000, max_chunks=24, no_chunk=False,
+            max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
+            raw=False, no_synth=False, synth_role=None, no_static=True,
+            think=False, save=None,
+        )
+        orig_open = open
+
+        def safe_open(path, mode="r", *a, **kw):
+            return mock.mock_open().return_value if "w" in mode else orig_open(path, mode, *a, **kw)
+
+        with mock.patch.object(review, "http_is_up", return_value=True), \
+             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+             mock.patch.object(review, "http_post_json", side_effect=fake_post), \
+             mock.patch("builtins.open", side_effect=safe_open):
+            review.cmd_review(args)
+
+        # Even though lou had higher tok/s on chunk 1, it retired on chunk 2 so synthesis must pick healthy local directly!
+        self.assertEqual(synth_models, ["chat-general"])
+
 
 if __name__ == "__main__":
     unittest.main()

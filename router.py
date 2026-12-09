@@ -315,34 +315,54 @@ def _inspect_request(body, headers=None):
     }
 
 
+def _poll_vram_once(cfg):
+    """Probe /api/ps across enabled backends in parallel and sync warm VRAM + online health state."""
+    enabled_items = [
+        (bname, binfo["url"])
+        for bname, binfo in (cfg.get("backends") or {}).items()
+        if is_enabled(binfo) and binfo.get("url")
+    ]
+    if not enabled_items:
+        return
+
+    def _probe(bname, burl):
+        return bname, burl, backend_get_json(burl, "/api/ps", timeout=1.5, quiet=True)
+
+    with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
+        futs = [pool.submit(_probe, bname, burl) for bname, burl in enabled_items]
+        for fut in as_completed(futs):
+            try:
+                bname, burl, ps = fut.result()
+            except Exception:
+                continue
+            if ps is not None:
+                names = {m.get("name") for m in ps.get("models", []) if m.get("name")}
+                with _state_lock:
+                    _vram_loaded[bname] = names
+                if _vram_online.get(bname) is False:
+                    _mark_healthy(bname)
+                    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                    sys.stdout.write(f"[{ts}] [vram-poll] Backend '{bname}' is back online (re-enabled in pools)\n")
+                    sys.stdout.flush()
+                _vram_online[bname] = True
+            else:
+                # Keep disconnected node deprioritized in all pools and purge stale VRAM/KV state
+                _mark_unhealthy(bname, cooldown=max(COOLDOWN_SECONDS, VRAM_POLL_INTERVAL * 3.0))
+                if _vram_online.get(bname) is not False:
+                    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                    sys.stderr.write(
+                        f"[{ts}] [vram-poll] Backend '{bname}' ({burl}) unreachable; shifted traffic to healthy nodes\n"
+                    )
+                    sys.stderr.flush()
+                _vram_online[bname] = False
+
+
 def _vram_poller_loop(stop_event):
     if VRAM_POLL_INTERVAL <= 0:
         return
     while not stop_event.wait(VRAM_POLL_INTERVAL):
         try:
-            cfg = load_config()
-            for bname, binfo in cfg.get("backends", {}).items():
-                if not is_enabled(binfo):
-                    continue
-                burl = binfo.get("url")
-                if not burl:
-                    continue
-                ps = backend_get_json(burl, "/api/ps", timeout=1.5, quiet=True)
-                if ps is not None:
-                    names = {m.get("name") for m in ps.get("models", []) if m.get("name")}
-                    with _state_lock:
-                        _vram_loaded[bname] = names
-                    if _vram_online.get(bname) is False:
-                        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-                        sys.stdout.write(f"[{ts}] [vram-poll] Backend '{bname}' is back online\n")
-                        sys.stdout.flush()
-                    _vram_online[bname] = True
-                else:
-                    if _vram_online.get(bname) is not False:
-                        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-                        sys.stderr.write(f"[{ts}] [vram-poll] Backend '{bname}' ({burl}) unreachable; suppressing repeat poll errors\n")
-                        sys.stderr.flush()
-                    _vram_online[bname] = False
+            _poll_vram_once(load_config())
         except Exception:
             pass
 
@@ -350,6 +370,11 @@ def _vram_poller_loop(stop_event):
 def _mark_unhealthy(bname, cooldown=COOLDOWN_SECONDS):
     with _state_lock:
         _unhealthy_until[bname] = time.monotonic() + cooldown
+        _vram_loaded.pop(bname, None)
+        stale_keys = [k for k, v in _prefix_affinity.items() if v[0] == bname]
+        for k in stale_keys:
+            _prefix_affinity.pop(k, None)
+        _slot_cond.notify_all()
 
 
 def _mark_healthy(bname):
@@ -930,13 +955,17 @@ def _resolve_and_acquire_first(cfg, requested_model, req_info=None):
         if sticky_target is not None and STICKY_WAIT_SECONDS > 0:
             st_backend, st_max_conc = sticky_target
             deadline = time.monotonic() + STICKY_WAIT_SECONDS
+            st_failed = False
             while _in_flight.get(st_backend, 0) >= st_max_conc:
+                if _unhealthy_until.get(st_backend, 0.0) > time.monotonic():
+                    st_failed = True
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 _slot_cond.wait(timeout=remaining)
-            if _in_flight.get(st_backend, 0) < st_max_conc:
-                sticky_waited = True
+            if st_failed or _in_flight.get(st_backend, 0) < st_max_conc:
+                sticky_waited = not st_failed
                 ordered, reasons, _ = _rank_pool_locked(
                     requested_model, strategy, cand_with_meta, req_info, aff_hit
                 )
@@ -1018,6 +1047,10 @@ def _wait_upstream_or_client_disconnect(client_sock, upstream_sock, timeout_s):
                 return False
             # Unexpected pipelined request bytes: stop monitoring client_sock
             watch_client = False
+
+
+class _ClientWriteError(Exception):
+    """Raised when writing response bytes to the downstream client socket fails."""
 
 
 class RouterHandler(BaseHTTPRequestHandler):
@@ -1120,8 +1153,13 @@ class RouterHandler(BaseHTTPRequestHandler):
 
         def _fetch(bname, burl):
             out = {}
-            for ep in endpoints:
-                out[ep] = backend_get_json(burl, ep, timeout=timeout, quiet=True)
+            eff_timeout = min(timeout, 0.6) if _vram_online.get(bname) is False else timeout
+            for idx_ep, ep in enumerate(endpoints):
+                res = backend_get_json(burl, ep, timeout=eff_timeout, quiet=True)
+                out[ep] = res
+                # Short-circuit secondary probe (e.g. /api/ps) when primary probe already failed
+                if idx_ep == 0 and res is None:
+                    break
             return bname, out
 
         with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
@@ -1142,7 +1180,7 @@ class RouterHandler(BaseHTTPRequestHandler):
         pools = cfg.get("pools", {})
 
         if path in ("/", "/health"):
-            probed = self._probe_backends_parallel(backends, ("/api/tags", "/api/ps"), timeout=2.5)
+            probed = self._probe_backends_parallel(backends, ("/api/tags", "/api/ps"), timeout=1.5)
             backends_status = {}
             for bname, binfo in backends.items():
                 enabled = is_enabled(binfo)
@@ -1469,20 +1507,32 @@ class RouterHandler(BaseHTTPRequestHandler):
                     if pool_name:
                         self.send_header("X-LLM-Pool", pool_name)
 
+                    def _end_client_headers():
+                        try:
+                            self.end_headers()
+                        except (BrokenPipeError, ConnectionResetError) as cw_exc:
+                            raise _ClientWriteError() from cw_exc
+
+                    def _write_client(data_bytes):
+                        try:
+                            self.wfile.write(data_bytes)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError) as cw_exc:
+                            raise _ClientWriteError() from cw_exc
+
                     resp_len = resp.getheader("Content-Length")
                     if resp_len is not None:
                         self.send_header("Content-Length", resp_len)
-                        self.end_headers()
+                        _end_client_headers()
                         headers_sent = True
                         while True:
                             chunk = resp.read(8192)
                             if not chunk:
                                 break
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
+                            _write_client(chunk)
                     elif self.request_version == "HTTP/1.0":
                         self.close_connection = True
-                        self.end_headers()
+                        _end_client_headers()
                         headers_sent = True
                         while True:
                             if _client_disconnected(self.connection):
@@ -1490,11 +1540,10 @@ class RouterHandler(BaseHTTPRequestHandler):
                             chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
                             if not chunk:
                                 break
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
+                            _write_client(chunk)
                     else:
                         self.send_header("Transfer-Encoding", "chunked")
-                        self.end_headers()
+                        _end_client_headers()
                         headers_sent = True
                         while True:
                             if _client_disconnected(self.connection):
@@ -1503,12 +1552,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                             chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
                             if not chunk:
                                 break
-                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
-                            self.wfile.write(chunk)
-                            self.wfile.write(b"\r\n")
-                            self.wfile.flush()
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
+                            _write_client(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        _write_client(b"0\r\n\r\n")
                     total_s = time.monotonic() - t_req
                     if resp.status < 400:
                         binfo = (cfg.get("backends") or {}).get(bname) or {}
@@ -1540,13 +1585,12 @@ class RouterHandler(BaseHTTPRequestHandler):
                         total_s,
                     )
                     return
-                except (BrokenPipeError, ConnectionResetError):
+                except _ClientWriteError:
+                    # Client hung up while receiving response: close socket without penalizing healthy backend
                     self.close_connection = True
                     return
                 except Exception as exc:
-                    if headers_sent:
-                        self.close_connection = True
-                        return
+                    # Upstream failed (including ConnectionResetError / BrokenPipeError / RemoteDisconnected / timeout)
                     _mark_unhealthy(bname)
                     _record_metric(
                         bname,
@@ -1558,6 +1602,15 @@ class RouterHandler(BaseHTTPRequestHandler):
                         pool=pool_name,
                         reason=route_reason,
                     )
+                    if headers_sent:
+                        self.close_connection = True
+                        self.log_message(
+                            "Upstream '%s' dropped mid-stream during %s (%s); marked unhealthy for next requests",
+                            bname,
+                            path,
+                            exc,
+                        )
+                        return
                     attempts.append(f"{bname} ({burl}): {exc}")
                     if pool_name and not is_last:
                         self.log_message(

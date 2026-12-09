@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from .core import http_is_up, is_enabled, load_config, router_url
+from .core import is_enabled, load_config, router_is_up, router_url
 from .nodes import _resolve_target_meta
 
 # --- OPENCODE INTEGRATION ---
@@ -490,7 +490,7 @@ def cmd_opencode_status(args):
 
     print("=== OPENCODE INTEGRATION STATUS ===")
     print(f"Config dir : {oc_dir}")
-    print(f"Router API : {rurl} ({'UP' if http_is_up(f'{rurl}/health') else 'DOWN'})")
+    print(f"Router API : {rurl} ({'UP' if router_is_up(rurl) else 'DOWN'})")
 
     if os.path.exists(oc_cfg_path):
         try:
@@ -538,7 +538,7 @@ def cmd_opencode_wrapper():
         "# Add this function to ~/.bashrc or ~/.zshrc to auto-start llm-stack\n"
         "# whenever you open OpenCode (works identically in WSL and over SSH):\n"
         "opencode() {\n"
-        f"  curl -sf {rurl}/health >/dev/null 2>&1 || llm-stack start\n"
+        f"  curl -sf {rurl}/stats >/dev/null 2>&1 || llm-stack start\n"
         '  command opencode "$@"\n'
         "}"
     )

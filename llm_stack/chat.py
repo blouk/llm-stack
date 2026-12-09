@@ -62,7 +62,7 @@ def stream_chat(cfg, role, messages, think=None):
 def cmd_test(target_roles):
     cfg = load_config()
     rurl = router_url(cfg)
-    if not http_is_up(f"{rurl}/health") and not ensure_router_running(cfg):
+    if not http_is_up(f"{rurl}/stats") and not http_is_up(f"{rurl}/health") and not ensure_router_running(cfg):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
     backends = cfg.get("backends", {})
@@ -126,7 +126,7 @@ def cmd_test(target_roles):
 def cmd_warmup(roles):
     cfg = load_config()
     rurl = router_url(cfg)
-    if not http_is_up(f"{rurl}/health") and not ensure_router_running(cfg):
+    if not http_is_up(f"{rurl}/stats") and not http_is_up(f"{rurl}/health") and not ensure_router_running(cfg):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
 
@@ -236,7 +236,7 @@ def cmd_ask(role_or_tokens, prompt_parts=None):
         print("Usage: llm-stack ask [role|pool] <prompt...>  (or pipe stdin)")
         sys.exit(1)
 
-    if not http_is_up(f"{router_url(cfg)}/health") and not ensure_router_running(cfg):
+    if not http_is_up(f"{router_url(cfg)}/stats") and not http_is_up(f"{router_url(cfg)}/health") and not ensure_router_running(cfg):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
 
@@ -249,7 +249,7 @@ def cmd_ask(role_or_tokens, prompt_parts=None):
 
 def cmd_delegate(task_parts):
     cfg = load_config()
-    if not http_is_up(f"{router_url(cfg)}/health") and not ensure_router_running(cfg):
+    if not http_is_up(f"{router_url(cfg)}/stats") and not http_is_up(f"{router_url(cfg)}/health") and not ensure_router_running(cfg):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
     task = " ".join(task_parts)
