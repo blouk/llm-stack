@@ -12,7 +12,6 @@ import time
 
 from .core import (
     RUN_DIR,
-    STACK_DIR,
     http_is_up,
     http_post_json,
     load_config,
@@ -51,11 +50,26 @@ def _extract_full_file_fallback(raw_reply, original):
     return candidate
 
 
+def _leading_indent(line):
+    return line[: len(line) - len(line.lstrip(" \t"))]
+
+
 def _match_and_replace_lines(original, search, replace):
-    # Tier 1: exact substring match
+    # Tier 1: exact substring match (refuse ambiguous multiple matches)
     count = original.count(search)
-    if count >= 1:
-        return original.replace(search, replace, 1), count
+    if count > 1:
+        return None, count
+    if count == 1:
+        if replace == "":
+            pos = original.find(search)
+            end = pos + len(search)
+            at_line_start = pos == 0 or original[pos - 1] == "\n"
+            if at_line_start and not search.endswith("\n"):
+                if end < len(original) and original[end] == "\n":
+                    return original[:pos] + original[end + 1 :], 1
+                if end + 1 < len(original) and original[end : end + 2] == "\r\n":
+                    return original[:pos] + original[end + 2 :], 1
+        return original.replace(search, replace, 1), 1
 
     orig_lines = original.splitlines(keepends=True)
     search_lines = search.splitlines()
@@ -77,7 +91,7 @@ def _match_and_replace_lines(original, search, replace):
             rep_lines = []
         return "".join(orig_lines[:i] + rep_lines + orig_lines[i + n :]), 1
 
-    # Tier 3: unique stripped-line window match (auto-adjusts uniform indentation shift)
+    # Tier 3: unique stripped-line window match with verified uniform indentation shift
     target_s = [l.strip() for l in search_lines]
     s_matches = []
     for i in range(len(orig_lines) - n + 1):
@@ -85,26 +99,39 @@ def _match_and_replace_lines(original, search, replace):
             s_matches.append(i)
     if len(s_matches) == 1:
         i = s_matches[0]
-        nl = "\r\n" if orig_lines[i].endswith("\r\n") else "\n"
-        # Compute indentation delta between first non-empty matched original line and search line
-        orig_indent = ""
-        search_indent = ""
-        for j in range(n):
-            if orig_lines[i + j].strip():
-                orig_indent = orig_lines[i + j][: len(orig_lines[i + j]) - len(orig_lines[i + j].lstrip(" \t"))]
-                search_indent = search_lines[j][: len(search_lines[j]) - len(search_lines[j].lstrip(" \t"))]
-                break
+        # Verify relative indentation consistency across all non-empty lines so Python nesting cannot be corrupted
+        non_empty_pairs = [
+            (_leading_indent(orig_lines[i + j]), _leading_indent(search_lines[j]))
+            for j in range(n)
+            if orig_lines[i + j].strip()
+        ]
+        if not non_empty_pairs:
+            return None, 0
+        orig_base = min((oi for oi, _ in non_empty_pairs), key=len)
+        search_base = min((si for _, si in non_empty_pairs), key=len)
+        for oi, si in non_empty_pairs:
+            if not oi.startswith(orig_base) or not si.startswith(search_base):
+                return None, 0
+            if oi[len(orig_base) :] != si[len(search_base) :]:
+                return None, 0
 
+        nl = "\r\n" if orig_lines[i].endswith("\r\n") else "\n"
         rep_lines = []
         if replace != "":
             for line in replace.splitlines():
                 if not line.strip():
                     rep_lines.append(nl)
                     continue
-                if search_indent and line.startswith(search_indent):
-                    adjusted = orig_indent + line[len(search_indent) :]
+                if search_base and line.startswith(search_base):
+                    adjusted = orig_base + line[len(search_base) :]
+                elif not search_base:
+                    adjusted = orig_base + line
                 else:
-                    adjusted = orig_indent + line if not search_indent else line
+                    # Dedented relative to search_base: reduce orig_base proportionally when space-indented
+                    cur_ind = _leading_indent(line)
+                    dedent_by = max(0, len(search_base) - len(cur_ind))
+                    new_ind = orig_base[:-dedent_by] if dedent_by and dedent_by <= len(orig_base) else ""
+                    adjusted = new_ind + line.lstrip(" \t")
                 rep_lines.append(adjusted + nl)
         return "".join(orig_lines[:i] + rep_lines + orig_lines[i + n :]), 1
 
@@ -122,10 +149,14 @@ def _apply_search_replace_blocks(original, blocks):
             continue
         new_text, count = _match_and_replace_lines(updated, search, replace)
         if new_text is not None:
-            if count > 1:
-                print(f"  [warn] Edit #{idx} matched {count} times; applying to first occurrence only")
             updated = new_text
             applied += 1
+        elif count > 1:
+            skipped += 1
+            first_line = search.splitlines()[0].strip() if search.splitlines() else ""
+            print(
+                f"  [warn] Edit #{idx} matched {count} times (ambiguous; starts with: {first_line[:70]!r}) — skipped"
+            )
         else:
             skipped += 1
             first_line = search.splitlines()[0].strip() if search.splitlines() else ""
@@ -148,8 +179,13 @@ def _check_syntax(filepath, content):
         except Exception as exc:
             return False, f"JSON syntax error: {exc}"
     first_line = content.splitlines()[0] if content.splitlines() else ""
-    if ext in (".sh", ".bash") or ("bash" in first_line and first_line.startswith("#!")):
-        proc = subprocess.run(["bash", "-n"], input=content, text=True, capture_output=True)
+    if ext in (".sh", ".bash") or bool(re.match(r"^#!.*\b(?:ba|da|a)?sh\b", first_line)):
+        if not shutil.which("bash"):
+            return True, None
+        try:
+            proc = subprocess.run(["bash", "-n"], input=content, text=True, capture_output=True, timeout=10)
+        except Exception:
+            return True, None
         if proc.returncode == 0:
             return True, "Bash syntax OK"
         err = (proc.stderr or "").strip().splitlines()[0] if proc.stderr else "syntax error"
@@ -157,18 +193,23 @@ def _check_syntax(filepath, content):
     return True, None
 
 
-def _token_matches_file(line, rel_display, basename):
+def _token_matches_file(line, rel_display, basename, extra_tokens=()):
     """Match a filename token at path/word boundaries (avoids matching parent dir names)."""
-    for tok in (rel_display, basename):
-        if not tok:
+    candidates = [rel_display, basename]
+    if extra_tokens:
+        candidates.extend(extra_tokens)
+    seen = set()
+    for tok in candidates:
+        if not tok or tok in seen:
             continue
+        seen.add(tok)
         pat = r"(?<![\w./-])" + re.escape(tok) + r"(?![\w./-])"
         if re.search(pat, line, flags=re.IGNORECASE):
             return True
     return False
 
 
-def _extract_file_guidance(guidance_body, rel_display, basename):
+def _extract_file_guidance(guidance_body, rel_display, basename, extra_tokens=()):
     """
     Extract only the review sections/bullets that specifically target (rel_display / basename),
     preventing cross-file bleed when fixing from a multi-file review report.
@@ -221,8 +262,8 @@ def _extract_file_guidance(guidance_body, rel_display, basename):
     matched_count = 0
     for heading, file_heading, item_header, item_lines in blocks:
         # Match strictly on the bullet header or enclosing file heading (not arbitrary mentions in another file's body)
-        if _token_matches_file(item_header, rel_display, basename) or (
-            file_heading and _token_matches_file(file_heading, rel_display, basename)
+        if _token_matches_file(item_header, rel_display, basename, extra_tokens=extra_tokens) or (
+            file_heading and _token_matches_file(file_heading, rel_display, basename, extra_tokens=extra_tokens)
         ):
             matched_by_heading.setdefault(heading, []).append("\n".join(item_lines))
             matched_count += 1
@@ -253,18 +294,23 @@ def _print_colored_diff(diff_lines):
             print(line, end="")
 
 
+def _is_virtual_review_target(tok):
+    return tok == "stdin" or tok.startswith("git ")
+
+
 def _parse_review_report(filepath):
     """Detect a saved llm-stack review report and extract its base dir and target files."""
     if not os.path.isfile(filepath):
         return False, None, []
     try:
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            head = [f.readline().strip() for _ in range(5)]
+            head = [f.readline().strip() for _ in range(8)]
     except OSError:
         return False, None, []
 
     base_dir = None
     targets = []
+    diff_files = []
     found_marker = False
     for line in head:
         if line.startswith("# Review base:"):
@@ -272,9 +318,13 @@ def _parse_review_report(filepath):
             found_marker = True
         elif line.startswith("# Review targets:"):
             raw = line.split(":", 1)[1].strip()
-            targets = [t.strip() for t in raw.split(",") if t.strip() and t.strip() not in ("git diff", "stdin")]
+            targets = [t.strip() for t in raw.split(",") if t.strip() and not _is_virtual_review_target(t.strip())]
             found_marker = True
-    return found_marker, base_dir, targets
+        elif line.startswith("# Review files:"):
+            raw = line.split(":", 1)[1].strip()
+            diff_files = [t.strip() for t in raw.split(",") if t.strip()]
+            found_marker = True
+    return found_marker, base_dir, (targets or diff_files)
 
 
 def _resolve_fix_files(targets, exts=None, base_dir=None):
@@ -286,10 +336,6 @@ def _resolve_fix_files(targets, exts=None, base_dir=None):
             alt = os.path.join(base_dir, target)
             if os.path.exists(alt):
                 candidate = alt
-        if not os.path.exists(candidate):
-            alt_stack = os.path.join(STACK_DIR, target)
-            if os.path.exists(alt_stack):
-                candidate = alt_stack
 
         if os.path.isdir(candidate):
             for _, full in _iter_directory_files(candidate, exts=exts):
@@ -393,6 +439,7 @@ def cmd_fix(args):
         for line in guidance.splitlines()
         if not line.startswith("# Review base:")
         and not line.startswith("# Review targets:")
+        and not line.startswith("# Review files:")
         and not line.startswith("# Review skipped:")
     )
 
@@ -416,11 +463,21 @@ def cmd_fix(args):
     for fpath in target_files:
         rel_display = os.path.relpath(fpath, os.getcwd())
         bname = os.path.basename(fpath)
+        extra_tokens = []
+        if report_base:
+            try:
+                rel_from_base = os.path.relpath(fpath, report_base)
+                if rel_from_base and not rel_from_base.startswith(".."):
+                    extra_tokens.append(rel_from_base)
+            except ValueError:
+                pass
 
         # Strictly isolate review findings for this file to prevent cross-file hallucinations
         file_guidance = guidance_body
         if from_file or not args.instruction:
-            filtered_text, matched_count = _extract_file_guidance(guidance_body, rel_display, bname)
+            filtered_text, matched_count = _extract_file_guidance(
+                guidance_body, rel_display, bname, extra_tokens=extra_tokens
+            )
             if matched_count > 0:
                 file_guidance = filtered_text
                 if args.instruction:
@@ -550,22 +607,37 @@ def cmd_fix(args):
         print()
         _print_colored_diff(diff_lines)
         print()
-        all_patches.append("".join(diff_lines))
 
-        if args.dry_run or args.patch:
+        if args.dry_run:
             continue
 
         if not syntax_ok and not args.force:
-            print(f"  [blocked] Refusing to write {rel_display} due to syntax error (pass --force to override).")
+            print(f"  [blocked] Refusing to apply/emit {rel_display} due to syntax error (pass --force to override).")
+            continue
+
+        if args.patch:
+            all_patches.append("".join(diff_lines))
             continue
 
         should_apply = args.yes
         if not should_apply:
-            try:
-                ans = input(f"Apply {applied} edit(s) to {rel_display}? [y/N]: ").strip().lower()
-                should_apply = ans in ("y", "yes", "o", "oui")
-            except EOFError:
-                should_apply = False
+            prompt_str = f"Apply {applied} edit(s) to {rel_display}? [y/N]: "
+            if from_file == "-":
+                try:
+                    with open("/dev/tty", "r", encoding="utf-8") as tty_in:
+                        sys.stdout.write(prompt_str)
+                        sys.stdout.flush()
+                        ans = tty_in.readline().strip().lower()
+                        should_apply = ans in ("y", "yes", "o", "oui")
+                except OSError:
+                    print("  [skipped] stdin was consumed by '--from -' and /dev/tty is unavailable (use --yes, --dry-run, or --patch).")
+                    should_apply = False
+            else:
+                try:
+                    ans = input(prompt_str).strip().lower()
+                    should_apply = ans in ("y", "yes", "o", "oui")
+                except EOFError:
+                    should_apply = False
 
         if should_apply:
             with open(fpath, "w", encoding="utf-8") as f:
@@ -576,6 +648,6 @@ def cmd_fix(args):
 
     if args.patch and all_patches:
         with open(args.patch, "w", encoding="utf-8") as f:
-            f.write("\n".join(all_patches))
+            f.write("".join(all_patches))
         print(f"\n[patch] Saved unified diff to {args.patch} (apply with: git apply {args.patch})")
 

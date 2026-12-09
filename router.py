@@ -5,13 +5,14 @@ with role routing, load-balanced pools, and automatic failover.
 """
 
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import http.client
 import json
 import os
 import re
 import select
-import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -21,6 +22,11 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STACK_DIR = os.path.dirname(os.path.abspath(__file__))
+if STACK_DIR not in sys.path:
+    sys.path.insert(0, STACK_DIR)
+
+from llm_stack.core import build_ssh_tunnel_cmd, normalize_model_name  # noqa: E402
+
 CONFIG_PATH = os.environ.get("LLM_STACK_CONFIG", os.path.join(STACK_DIR, "config.json"))
 EXAMPLE_CONFIG_PATH = os.path.join(STACK_DIR, "config.example.json")
 RUN_DIR = os.path.join(STACK_DIR, "run")
@@ -35,7 +41,22 @@ PREFIX_AFFINITY_TTL = float(os.environ.get("LLM_STACK_AFFINITY_TTL", "600"))
 PREFIX_AFFINITY_MAX = 256
 VRAM_POLL_INTERVAL = float(os.environ.get("LLM_STACK_VRAM_POLL", "4"))
 WATCHDOG_INTERVAL = float(os.environ.get("LLM_STACK_WATCHDOG_INTERVAL", "30"))
+WATCHDOG_MAX_BACKOFF = float(os.environ.get("LLM_STACK_WATCHDOG_MAX_BACKOFF", "300"))
+MAX_REQUEST_BODY_BYTES = int(os.environ.get("LLM_STACK_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
+CORS_ALLOW_ORIGIN = os.environ.get("LLM_STACK_CORS_ORIGIN", "").strip()
 VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover", "fastest", "smart")
+ALLOWED_POST_PATHS = frozenset(
+    {
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/api/chat",
+        "/api/generate",
+        "/api/embed",
+        "/api/embeddings",
+        "/api/show",
+    }
+)
 
 _DEEP_INTENT_RE = re.compile(
     r"\b(architect\w*|design|refactor\w*|review|plan|debug|concurrency|race condition|deadlock|security audit|migration)\b",
@@ -43,6 +64,8 @@ _DEEP_INTENT_RE = re.compile(
 )
 
 _started_at = time.time()
+_config_lock = threading.Lock()
+_config_cache = {"key": None, "data": None}
 _state_lock = threading.Lock()
 _slot_cond = threading.Condition(_state_lock)
 _in_flight = {}
@@ -51,6 +74,9 @@ _unhealthy_until = {}
 _metrics = {}
 _recent_requests = deque(maxlen=50)
 _tunnel_last_retry = {}
+_tunnel_retry_count = {}
+_watchdog_procs = {}       # {backend_name: subprocess.Popen}
+_vram_online = {}          # {backend_name: bool} for transition-only logging
 _vram_loaded = {}          # {backend_name: set(model_names)}
 _prefix_affinity = OrderedDict()  # {prefix_hash: (backend_name, model_name, monotonic_ts)}
 
@@ -58,11 +84,33 @@ _prefix_affinity = OrderedDict()  # {prefix_hash: (backend_name, model_name, mon
 def load_config():
     path = CONFIG_PATH if os.path.exists(CONFIG_PATH) else EXAMPLE_CONFIG_PATH
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, PermissionError, json.JSONDecodeError) as e:
+        st = os.stat(path)
+        cache_key = (path, st.st_mtime_ns, st.st_size)
+    except OSError as e:
+        with _config_lock:
+            if _config_cache["data"] is not None:
+                return _config_cache["data"]
         print(f"Error loading configuration: {e}", file=sys.stderr)
         return {}
+
+    with _config_lock:
+        if _config_cache["key"] == cache_key and _config_cache["data"] is not None:
+            return _config_cache["data"]
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Configuration root must be a JSON object")
+    except (FileNotFoundError, PermissionError, json.JSONDecodeError, ValueError, OSError) as e:
+        print(f"Error loading configuration: {e}", file=sys.stderr)
+        with _config_lock:
+            return _config_cache["data"] if _config_cache["data"] is not None else {}
+
+    with _config_lock:
+        _config_cache["key"] = cache_key
+        _config_cache["data"] = data
+    return data
 
 
 def is_enabled(binfo):
@@ -74,6 +122,25 @@ def parse_url(url):
     host = p.hostname or "127.0.0.1"
     port = p.port or (443 if p.scheme == "https" else 80)
     return host, port
+
+
+def _make_http_connection(url, timeout):
+    p = urllib.parse.urlparse(url)
+    is_https = p.scheme == "https"
+    host = p.hostname or "127.0.0.1"
+    port = p.port or (443 if is_https else 80)
+    conn_cls = http.client.HTTPSConnection if is_https else http.client.HTTPConnection
+    return conn_cls(host, port, timeout=timeout)
+
+
+def _is_model_warm(loaded_set, model_name):
+    """Return True if model_name is resident in loaded_set, normalizing bare ':latest' tags."""
+    if not loaded_set or not model_name:
+        return False
+    if model_name in loaded_set:
+        return True
+    norm = normalize_model_name(model_name)
+    return any(normalize_model_name(m) == norm for m in loaded_set)
 
 
 def _acquire_backend(bname):
@@ -257,11 +324,25 @@ def _vram_poller_loop(stop_event):
             for bname, binfo in cfg.get("backends", {}).items():
                 if not is_enabled(binfo):
                     continue
-                ps = backend_get_json(binfo["url"], "/api/ps", timeout=1.5)
+                burl = binfo.get("url")
+                if not burl:
+                    continue
+                ps = backend_get_json(burl, "/api/ps", timeout=1.5, quiet=True)
                 if ps is not None:
                     names = {m.get("name") for m in ps.get("models", []) if m.get("name")}
                     with _state_lock:
                         _vram_loaded[bname] = names
+                    if _vram_online.get(bname) is False:
+                        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                        sys.stdout.write(f"[{ts}] [vram-poll] Backend '{bname}' is back online\n")
+                        sys.stdout.flush()
+                    _vram_online[bname] = True
+                else:
+                    if _vram_online.get(bname) is not False:
+                        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                        sys.stderr.write(f"[{ts}] [vram-poll] Backend '{bname}' ({burl}) unreachable; suppressing repeat poll errors\n")
+                        sys.stderr.flush()
+                    _vram_online[bname] = False
         except Exception:
             pass
 
@@ -305,7 +386,7 @@ def _record_metric(
         m["requests"] += 1
         if is_err:
             m["errors"] += 1
-        elif latency_s is not None:
+        elif status is not None and 200 <= status < 400 and latency_s is not None:
             prev = m["ema_latency_s"]
             m["ema_latency_s"] = latency_s if prev is None else (EMA_ALPHA * latency_s + (1.0 - EMA_ALPHA) * prev)
             if ttft_s is not None:
@@ -353,40 +434,47 @@ def _tcp_port_open(host, port, timeout=0.5):
         return False
 
 
+def _reap_watchdog_procs():
+    """Reap exited SSH tunnel children spawned by the watchdog to prevent zombie accumulation."""
+    for name in list(_watchdog_procs.keys()):
+        proc = _watchdog_procs.get(name)
+        if proc is not None and proc.poll() is not None:
+            _watchdog_procs.pop(name, None)
+
+
 def _ensure_ssh_tunnel(bname, binfo):
-    """Reconnect a dropped SSH tunnel if its local forwarded port is no longer listening."""
+    """Reconnect a dropped SSH tunnel with exponential backoff and child reaping."""
+    _reap_watchdog_procs()
     local_port = binfo.get("local_port")
     ssh_host = binfo.get("ssh_host")
     if not local_port or not ssh_host:
         return False
     if _tcp_port_open("127.0.0.1", int(local_port), timeout=0.5):
+        _tunnel_retry_count.pop(bname, None)
         return True
 
+    # Avoid spawning overlapping SSH processes if the previous attempt is still connecting
+    existing = _watchdog_procs.get(bname)
+    if existing is not None and existing.poll() is None:
+        return False
+
     now = time.monotonic()
+    retry_n = _tunnel_retry_count.get(bname, 0)
+    base_delay = max(15.0, WATCHDOG_INTERVAL)
+    backoff_delay = min(WATCHDOG_MAX_BACKOFF, base_delay * (2 ** min(retry_n, 4)))
     last = _tunnel_last_retry.get(bname, 0.0)
-    if now - last < max(15.0, WATCHDOG_INTERVAL):
+    if last > 0.0 and (now - last) < backoff_delay:
         return False
     _tunnel_last_retry[bname] = now
+    _tunnel_retry_count[bname] = retry_n + 1
+
+    try:
+        cmd, env, _ = build_ssh_tunnel_cmd(binfo)
+    except ValueError as exc:
+        print(f"[watchdog] Skipping invalid SSH backend '{bname}': {exc}", file=sys.stderr)
+        return False
 
     remote_port = int(binfo.get("remote_port", 11434))
-    ssh_port = binfo.get("ssh_port")
-    autossh_bin = shutil.which("autossh")
-    env = os.environ.copy()
-    if autossh_bin:
-        env["AUTOSSH_GATETIME"] = "0"
-        cmd = [autossh_bin, "-M", "0", "-NT"]
-    else:
-        cmd = ["ssh", "-NT"]
-    cmd += [
-        "-o", "BatchMode=yes",
-        "-o", "ExitOnForwardFailure=yes",
-        "-o", "ServerAliveInterval=15",
-        "-o", "ServerAliveCountMax=2",
-    ]
-    if ssh_port:
-        cmd += ["-p", str(ssh_port)]
-    cmd += ["-L", f"127.0.0.1:{int(local_port)}:127.0.0.1:{remote_port}", ssh_host]
-
     try:
         os.makedirs(RUN_DIR, exist_ok=True)
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -400,11 +488,12 @@ def _ensure_ssh_tunnel(bname, binfo):
                 env=env,
                 start_new_session=True,
             )
+        _watchdog_procs[bname] = proc
         with open(os.path.join(RUN_DIR, f"tunnel-{bname}.pid"), "w", encoding="utf-8") as pf:
             pf.write(str(proc.pid))
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         sys.stdout.write(
-            f"[{ts}] [watchdog] Reopened SSH tunnel for '{bname}' (127.0.0.1:{local_port} -> {ssh_host}:{remote_port}, PID {proc.pid})\n"
+            f"[{ts}] [watchdog] Reopened SSH tunnel for '{bname}' (127.0.0.1:{local_port} -> {ssh_host}:{remote_port}, PID {proc.pid}, next backoff {int(min(WATCHDOG_MAX_BACKOFF, base_delay * (2 ** min(retry_n + 1, 4))))}s)\n"
         )
         sys.stdout.flush()
         return True
@@ -418,6 +507,7 @@ def _ssh_watchdog_loop(stop_event):
         return
     while not stop_event.wait(WATCHDOG_INTERVAL):
         try:
+            _reap_watchdog_procs()
             cfg = load_config()
             for bname, binfo in cfg.get("backends", {}).items():
                 if is_enabled(binfo) and binfo.get("type") == "ssh":
@@ -426,9 +516,8 @@ def _ssh_watchdog_loop(stop_event):
             print(f"[watchdog] Error: {exc}", file=sys.stderr)
 
 
-def backend_get_json(url, path, timeout=3.0):
-    host, port = parse_url(url)
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+def backend_get_json(url, path, timeout=3.0, quiet=False):
+    conn = _make_http_connection(url, timeout=timeout)
     try:
         conn.request("GET", path)
         resp = conn.getresponse()
@@ -437,7 +526,8 @@ def backend_get_json(url, path, timeout=3.0):
             return json.loads(raw.decode("utf-8", errors="strict"))
         return None
     except Exception as e:
-        print(f"Error fetching JSON from {url}: {e}", file=sys.stderr)
+        if not quiet:
+            print(f"Error fetching JSON from {url}: {e}", file=sys.stderr)
         return None
     finally:
         conn.close()
@@ -449,13 +539,16 @@ def resolve_route(cfg, requested_model):
 
     if requested_model in roles:
         role = roles[requested_model]
-        bname = role["backend"]
+        bname = role.get("backend", "")
         if bname not in backends:
-            return bname, None, role["model"], role.get("options", {}), f"Unknown backend '{bname}' for role '{requested_model}'"
+            return bname, None, role.get("model", ""), role.get("options", {}), f"Unknown backend '{bname}' for role '{requested_model}'"
         binfo = backends[bname]
         if not is_enabled(binfo):
-            return bname, None, role["model"], role.get("options", {}), f"Backend '{bname}' is disabled"
-        return bname, binfo["url"], role["model"], role.get("options", {}), None
+            return bname, None, role.get("model", ""), role.get("options", {}), f"Backend '{bname}' is disabled"
+        burl = binfo.get("url")
+        if not burl:
+            return bname, None, role.get("model", ""), role.get("options", {}), f"Backend '{bname}' has no URL configured"
+        return bname, burl, role.get("model", ""), role.get("options", {}), None
 
     if requested_model and "/" in requested_model:
         prefix, rest = requested_model.split("/", 1)
@@ -463,7 +556,10 @@ def resolve_route(cfg, requested_model):
             binfo = backends[prefix]
             if not is_enabled(binfo):
                 return prefix, None, rest, {}, f"Backend '{prefix}' is disabled"
-            return prefix, binfo["url"], rest, {}, None
+            burl = binfo.get("url")
+            if not burl:
+                return prefix, None, rest, {}, f"Backend '{prefix}' has no URL configured"
+            return prefix, burl, rest, {}, None
 
     default_b = cfg.get("default_backend", "local")
     if default_b not in backends:
@@ -471,7 +567,10 @@ def resolve_route(cfg, requested_model):
     binfo = backends[default_b]
     if not is_enabled(binfo):
         return default_b, None, requested_model, {}, f"Default backend '{default_b}' is disabled"
-    return default_b, binfo["url"], requested_model, {}, None
+    burl = binfo.get("url")
+    if not burl:
+        return default_b, None, requested_model, {}, f"Default backend '{default_b}' has no URL configured"
+    return default_b, burl, requested_model, {}, None
 
 
 def _infer_candidate_meta(cfg, target, bname, real_model, opts):
@@ -596,6 +695,172 @@ def _resolve_pool_targets_with_meta(cfg, pool_info):
     return resolved, errors
 
 
+def _rank_pool_locked(requested_model, strategy, cand_with_meta, req_info, aff_hit):
+    """Rank pool candidates under _state_lock. Caller MUST hold _state_lock."""
+    est_tokens = req_info.get("est_tokens", 0)
+    has_tools = bool(req_info.get("has_tools", False))
+    intent = req_info.get("intent", "general")
+
+    now = time.monotonic()
+    reasons = {}
+    sticky_target = None
+
+    healthy = []
+    cooling = []
+    for idx, (cand, meta) in enumerate(cand_with_meta):
+        bname = cand[0]
+        until = _unhealthy_until.get(bname, 0.0)
+        if until > now:
+            cooling.append((until, idx, cand, meta))
+        else:
+            if until:
+                _unhealthy_until.pop(bname, None)
+            healthy.append((idx, cand, meta))
+
+    ordered = []
+    if healthy:
+        if strategy == "smart":
+            # 1. Hard context & tool filtering (soft fallback if none qualify)
+            eligible = healthy
+            ctx_filtered = False
+            ctx_soft_fallback = False
+            tools_filtered = False
+
+            if has_tools:
+                tool_ok = [item for item in eligible if item[2]["has_tools"]]
+                if tool_ok:
+                    if len(tool_ok) < len(eligible):
+                        tools_filtered = True
+                    eligible = tool_ok
+
+            if est_tokens > 0:
+                needed_ctx = est_tokens + 1024
+                ctx_ok = [item for item in eligible if item[2]["num_ctx"] >= needed_ctx]
+                if ctx_ok:
+                    if len(ctx_ok) < len(eligible):
+                        ctx_filtered = True
+                    eligible = ctx_ok
+                else:
+                    # Soft fallback: keep only candidates with the largest available num_ctx
+                    max_ctx = max(item[2]["num_ctx"] for item in eligible)
+                    eligible = [item for item in eligible if item[2]["num_ctx"] == max_ctx]
+                    ctx_filtered = True
+                    ctx_soft_fallback = True
+
+            # 2. DualMap composite scoring: KVHit + WarmVRAM + IntentFit - InFlight - Latency - SwapPenalty
+            scored = []
+            for idx_i, cand_i, meta_i in eligible:
+                bn, _, rm, _ = cand_i
+                inflight = _in_flight.get(bn, 0)
+                max_conc = meta_i["max_concurrency"]
+                loaded = _vram_loaded.get(bn) or set()
+                ema = (_metrics.get(bn) or {}).get("ema_latency_s")
+                lat = ema if ema is not None else 1.5
+
+                score = 0.0
+                tags = [f"smart:{intent}"]
+                if ctx_filtered:
+                    tags.append(f"ctx-max={meta_i['num_ctx']}" if ctx_soft_fallback else f"ctx>={meta_i['num_ctx']}")
+                if tools_filtered:
+                    tags.append("tools")
+
+                is_kv_hit = aff_hit is not None and aff_hit == (bn, rm)
+                if is_kv_hit:
+                    score += 50.0
+                    tags.append("kv-hit")
+                    if inflight >= max_conc:
+                        sticky_target = (bn, max_conc)
+
+                if _is_model_warm(loaded, rm):
+                    score += 25.0
+                    tags.append("warm")
+                elif loaded and meta_i["vram_constrained"]:
+                    score -= 30.0
+                    tags.append("swap-pen")
+
+                score += _intent_fit_bonus(intent, has_tools, meta_i)
+                score -= inflight * 35.0
+                if inflight >= max_conc:
+                    score -= 60.0
+                    tags.append("busy")
+                score -= min(40.0, lat * 1.5)
+
+                reasons[(bn, rm)] = "+".join(tags)
+                scored.append((score, -idx_i, cand_i))
+
+            scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            ordered = [item[2] for item in scored]
+
+            # Append filtered-out healthy candidates only as last-resort failover
+            ordered_keys = {(c[0], c[2]) for c in ordered}
+            for _, cand_i, _ in healthy:
+                k = (cand_i[0], cand_i[2])
+                if k not in ordered_keys:
+                    reasons[k] = "smart-fallback"
+                    ordered.append(cand_i)
+
+        elif strategy == "least-busy":
+            keyed = []
+            for idx_i, cand_i, meta_i in healthy:
+                bn, _, rm, _ = cand_i
+                inflight = _in_flight.get(bn, 0)
+                saturated = 1 if inflight >= meta_i["max_concurrency"] else 0
+                is_kv_hit = aff_hit == (bn, rm)
+                kv_bonus = 0 if (is_kv_hit and not saturated) else 1
+                reasons[(bn, rm)] = "least-busy+kv-hit" if kv_bonus == 0 else "least-busy"
+                if is_kv_hit and saturated:
+                    sticky_target = (bn, meta_i["max_concurrency"])
+                keyed.append(((saturated, kv_bonus, inflight, idx_i), cand_i))
+            keyed.sort(key=lambda x: x[0])
+            ordered = [item[1] for item in keyed]
+
+        elif strategy == "fastest":
+            keyed = []
+            for idx_i, cand_i, meta_i in healthy:
+                bn, _, rm, _ = cand_i
+                inflight = _in_flight.get(bn, 0)
+                saturated = 1 if inflight >= meta_i["max_concurrency"] else 0
+                ema = (_metrics.get(bn) or {}).get("ema_latency_s")
+                lat_score = ema if ema is not None else 1.0
+                warm_bonus = -0.3 if _is_model_warm(_vram_loaded.get(bn) or set(), rm) else 0.0
+                is_kv_hit = aff_hit == (bn, rm)
+                kv_bonus = -0.5 if is_kv_hit else 0.0
+                if is_kv_hit and saturated:
+                    sticky_target = (bn, meta_i["max_concurrency"])
+                tag = "fastest"
+                if kv_bonus < 0:
+                    tag += "+kv-hit"
+                if warm_bonus < 0:
+                    tag += "+warm"
+                reasons[(bn, rm)] = tag
+                keyed.append(((saturated, inflight, lat_score + warm_bonus + kv_bonus, idx_i), cand_i))
+            keyed.sort(key=lambda x: x[0])
+            ordered = [item[1] for item in keyed]
+
+        elif strategy == "round-robin":
+            pos = _rr_counters.get(requested_model, 0) % len(healthy)
+            _rr_counters[requested_model] = pos + 1
+            rotated = healthy[pos:] + healthy[:pos]
+            ordered = [item[1] for item in rotated]
+            for _, cand_i, _ in rotated:
+                reasons[(cand_i[0], cand_i[2])] = "round-robin"
+
+        else:  # failover
+            ordered = []
+            for _, cand_i, _ in healthy:
+                bn, _, rm, _ = cand_i
+                reasons[(bn, rm)] = "failover"
+                ordered.append(cand_i)
+
+    if cooling:
+        cooling.sort(key=lambda item: (item[0], item[1]))
+        for _, _, cand_i, _ in cooling:
+            reasons[(cand_i[0], cand_i[2])] = "cooldown-fallback"
+            ordered.append(cand_i)
+
+    return ordered, reasons, sticky_target
+
+
 def resolve_candidates_detailed(cfg, requested_model, req_info=None):
     """
     Resolve a requested model name into an ordered list of candidate routes plus routing metadata.
@@ -614,176 +879,71 @@ def resolve_candidates_detailed(cfg, requested_model, req_info=None):
             return [], requested_model, {}, None, f"Pool '{requested_model}' has no enabled targets ({detail})"
 
         req_info = req_info or {}
-        est_tokens = req_info.get("est_tokens", 0)
-        has_tools = bool(req_info.get("has_tools", False))
-        intent = req_info.get("intent", "general")
         prefix_hash = req_info.get("prefix_hash")
         aff_hit = _lookup_prefix_affinity(prefix_hash) if prefix_hash else None
 
-        now = time.monotonic()
-        reasons = {}
-        sticky_target = None
-
         with _state_lock:
-            healthy = []
-            cooling = []
-            for idx, (cand, meta) in enumerate(cand_with_meta):
-                bname = cand[0]
-                until = _unhealthy_until.get(bname, 0.0)
-                if until > now:
-                    cooling.append((until, idx, cand, meta))
-                else:
-                    if until:
-                        _unhealthy_until.pop(bname, None)
-                    healthy.append((idx, cand, meta))
-
-            ordered = []
-            if healthy:
-                if strategy == "smart":
-                    # 1. Hard context & tool filtering (soft fallback if none qualify)
-                    eligible = healthy
-                    ctx_filtered = False
-                    tools_filtered = False
-
-                    if has_tools:
-                        tool_ok = [item for item in eligible if item[2]["has_tools"]]
-                        if tool_ok:
-                            if len(tool_ok) < len(eligible):
-                                tools_filtered = True
-                            eligible = tool_ok
-
-                    if est_tokens > 0:
-                        needed_ctx = est_tokens + 1024
-                        ctx_ok = [item for item in eligible if item[2]["num_ctx"] >= needed_ctx]
-                        if ctx_ok:
-                            if len(ctx_ok) < len(eligible):
-                                ctx_filtered = True
-                            eligible = ctx_ok
-                        else:
-                            # Soft fallback: keep only candidates with the largest available num_ctx
-                            max_ctx = max(item[2]["num_ctx"] for item in eligible)
-                            eligible = [item for item in eligible if item[2]["num_ctx"] == max_ctx]
-                            ctx_filtered = True
-
-                    # 2. DualMap composite scoring: KVHit + WarmVRAM + IntentFit - InFlight - Latency - SwapPenalty
-                    scored = []
-                    for idx_i, cand_i, meta_i in eligible:
-                        bn, _, rm, _ = cand_i
-                        inflight = _in_flight.get(bn, 0)
-                        max_conc = meta_i["max_concurrency"]
-                        loaded = _vram_loaded.get(bn) or set()
-                        ema = (_metrics.get(bn) or {}).get("ema_latency_s")
-                        lat = ema if ema is not None else 1.5
-
-                        score = 0.0
-                        tags = [f"smart:{intent}"]
-                        if ctx_filtered:
-                            tags.append(f"ctx>={meta_i['num_ctx']}")
-                        if tools_filtered:
-                            tags.append("tools")
-
-                        is_kv_hit = aff_hit is not None and aff_hit == (bn, rm)
-                        if is_kv_hit:
-                            score += 50.0
-                            tags.append("kv-hit")
-                            if inflight >= max_conc:
-                                sticky_target = (bn, max_conc)
-
-                        if rm in loaded:
-                            score += 25.0
-                            tags.append("warm")
-                        elif loaded and meta_i["vram_constrained"]:
-                            score -= 30.0
-                            tags.append("swap-pen")
-
-                        score += _intent_fit_bonus(intent, has_tools, meta_i)
-                        score -= inflight * 35.0
-                        if inflight >= max_conc:
-                            score -= 60.0
-                            tags.append("busy")
-                        score -= min(40.0, lat * 1.5)
-
-                        reasons[(bn, rm)] = "+".join(tags)
-                        scored.append((score, -idx_i, cand_i))
-
-                    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                    ordered = [item[2] for item in scored]
-
-                    # Append filtered-out healthy candidates only as last-resort failover
-                    ordered_keys = {(c[0], c[2]) for c in ordered}
-                    for _, cand_i, _ in healthy:
-                        k = (cand_i[0], cand_i[2])
-                        if k not in ordered_keys:
-                            reasons[k] = "smart-fallback"
-                            ordered.append(cand_i)
-
-                elif strategy == "least-busy":
-                    def _lb_key(item):
-                        idx_i, cand_i, meta_i = item
-                        bn, _, rm, _ = cand_i
-                        inflight = _in_flight.get(bn, 0)
-                        saturated = 1 if inflight >= meta_i["max_concurrency"] else 0
-                        kv_bonus = 0 if (aff_hit == (bn, rm) and not saturated) else 1
-                        reasons[(bn, rm)] = "least-busy+kv-hit" if kv_bonus == 0 else "least-busy"
-                        if aff_hit == (bn, rm) and saturated:
-                            nonlocal sticky_target
-                            sticky_target = (bn, meta_i["max_concurrency"])
-                        return (saturated, kv_bonus, inflight, idx_i)
-
-                    healthy.sort(key=_lb_key)
-                    ordered = [item[1] for item in healthy]
-
-                elif strategy == "fastest":
-                    def _speed_key(item):
-                        idx_i, cand_i, meta_i = item
-                        bn, _, rm, _ = cand_i
-                        inflight = _in_flight.get(bn, 0)
-                        saturated = 1 if inflight >= meta_i["max_concurrency"] else 0
-                        ema = (_metrics.get(bn) or {}).get("ema_latency_s")
-                        lat_score = ema if ema is not None else 1.0
-                        warm_bonus = -0.3 if rm in (_vram_loaded.get(bn) or set()) else 0.0
-                        kv_bonus = -0.5 if aff_hit == (bn, rm) else 0.0
-                        if aff_hit == (bn, rm) and saturated:
-                            nonlocal sticky_target
-                            sticky_target = (bn, meta_i["max_concurrency"])
-                        tag = "fastest"
-                        if kv_bonus < 0:
-                            tag += "+kv-hit"
-                        if warm_bonus < 0:
-                            tag += "+warm"
-                        reasons[(bn, rm)] = tag
-                        return (saturated, inflight, lat_score + warm_bonus + kv_bonus, idx_i)
-
-                    healthy.sort(key=_speed_key)
-                    ordered = [item[1] for item in healthy]
-
-                elif strategy == "round-robin":
-                    pos = _rr_counters.get(requested_model, 0) % len(healthy)
-                    _rr_counters[requested_model] = pos + 1
-                    rotated = healthy[pos:] + healthy[:pos]
-                    ordered = [item[1] for item in rotated]
-                    for _, cand_i, _ in rotated:
-                        reasons[(cand_i[0], cand_i[2])] = "round-robin"
-
-                else:  # failover
-                    ordered = []
-                    for _, cand_i, meta_i in healthy:
-                        bn, _, rm, _ = cand_i
-                        reasons[(bn, rm)] = "failover"
-                        ordered.append(cand_i)
-
-            if cooling:
-                cooling.sort(key=lambda item: (item[0], item[1]))
-                for _, _, cand_i, _ in cooling:
-                    reasons[(cand_i[0], cand_i[2])] = "cooldown-fallback"
-                    ordered.append(cand_i)
-
+            ordered, reasons, sticky_target = _rank_pool_locked(
+                requested_model, strategy, cand_with_meta, req_info, aff_hit
+            )
         return ordered, requested_model, reasons, sticky_target, None
 
     bname, burl, real_model, default_opts, err = resolve_route(cfg, requested_model)
     if err or not burl:
         return [], None, {}, None, err or "Backend unavailable"
     return [(bname, burl, real_model, default_opts)], None, {(bname, real_model): "direct"}, None, None
+
+
+def _resolve_and_acquire_first(cfg, requested_model, req_info=None):
+    """
+    Atomically resolve candidates, perform optional sticky wait on KV-hot backends,
+    and acquire an in-flight slot for candidates[0] under _state_lock (prevents TOCTOU races).
+    Returns (candidates, pool_name, reasons, sticky_waited, error_message).
+    """
+    pools = cfg.get("pools", {})
+    if requested_model not in pools:
+        bname, burl, real_model, default_opts, err = resolve_route(cfg, requested_model)
+        if err or not burl:
+            return [], None, {}, False, err or "Backend unavailable"
+        _acquire_backend(bname)
+        return [(bname, burl, real_model, default_opts)], None, {(bname, real_model): "direct"}, False, None
+
+    pool_info = pools[requested_model]
+    strategy = pool_info.get("strategy", "least-busy")
+    if strategy not in VALID_POOL_STRATEGIES:
+        strategy = "least-busy"
+
+    cand_with_meta, errors = _resolve_pool_targets_with_meta(cfg, pool_info)
+    if not cand_with_meta:
+        detail = "; ".join(errors) if errors else "no targets configured"
+        return [], requested_model, {}, False, f"Pool '{requested_model}' has no enabled targets ({detail})"
+
+    req_info = req_info or {}
+    prefix_hash = req_info.get("prefix_hash")
+    aff_hit = _lookup_prefix_affinity(prefix_hash) if prefix_hash else None
+
+    sticky_waited = False
+    with _state_lock:
+        ordered, reasons, sticky_target = _rank_pool_locked(
+            requested_model, strategy, cand_with_meta, req_info, aff_hit
+        )
+        if sticky_target is not None and STICKY_WAIT_SECONDS > 0:
+            st_backend, st_max_conc = sticky_target
+            deadline = time.monotonic() + STICKY_WAIT_SECONDS
+            while _in_flight.get(st_backend, 0) >= st_max_conc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                _slot_cond.wait(timeout=remaining)
+            if _in_flight.get(st_backend, 0) < st_max_conc:
+                sticky_waited = True
+                ordered, reasons, _ = _rank_pool_locked(
+                    requested_model, strategy, cand_with_meta, req_info, aff_hit
+                )
+        if ordered:
+            first_b = ordered[0][0]
+            _in_flight[first_b] = _in_flight.get(first_b, 0) + 1
+    return ordered, requested_model, reasons, sticky_waited, None
 
 
 def resolve_candidates(cfg, requested_model, req_info=None):
@@ -793,6 +953,25 @@ def resolve_candidates(cfg, requested_model, req_info=None):
     """
     ordered, pool_name, _, _, err = resolve_candidates_detailed(cfg, requested_model, req_info=req_info)
     return ordered, pool_name, err
+
+
+def _client_disconnected(client_sock):
+    """Non-blocking check for whether the client TCP socket has closed (EOF/reset)."""
+    if client_sock is None:
+        return False
+    try:
+        fd = client_sock.fileno()
+        if not isinstance(fd, int) or fd < 0:
+            return False
+        readable, _, _ = select.select([client_sock], [], [], 0)
+        if not readable:
+            return False
+        peek = client_sock.recv(1, socket.MSG_PEEK)
+        return peek == b""
+    except (ConnectionResetError, BrokenPipeError):
+        return True
+    except (ValueError, TypeError, OSError):
+        return False
 
 
 def _wait_upstream_or_client_disconnect(client_sock, upstream_sock, timeout_s):
@@ -854,6 +1033,7 @@ class RouterHandler(BaseHTTPRequestHandler):
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             parts = []
+            total = 0
             while True:
                 size_line = self.rfile.readline(65537)
                 if not size_line:
@@ -868,6 +1048,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
                     break
+                total += chunk_size
+                if MAX_REQUEST_BODY_BYTES > 0 and total > MAX_REQUEST_BODY_BYTES:
+                    raise ValueError(f"Request body exceeds limit ({MAX_REQUEST_BODY_BYTES} bytes)")
                 chunk = self.rfile.read(chunk_size)
                 if len(chunk) < chunk_size:
                     raise ValueError("Truncated chunked request body")
@@ -881,19 +1064,30 @@ class RouterHandler(BaseHTTPRequestHandler):
         length = int(raw_len.strip())
         if length < 0:
             raise ValueError("Negative Content-Length")
-        return self.rfile.read(length) if length > 0 else b"{}"
+        if MAX_REQUEST_BODY_BYTES > 0 and length > MAX_REQUEST_BODY_BYTES:
+            raise ValueError(f"Request body exceeds limit ({MAX_REQUEST_BODY_BYTES} bytes)")
+        if length == 0:
+            return b"{}"
+        data = self.rfile.read(length)
+        if len(data) < length:
+            raise ValueError("Truncated request body")
+        return data
 
     def log_message(self, fmt, *args):
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         sys.stdout.write(f"[{ts}] {self.address_string()} {fmt % args}\n")
         sys.stdout.flush()
 
+    def _send_cors_headers(self):
+        if CORS_ALLOW_ORIGIN:
+            self.send_header("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN)
+
     def _send_json(self, code, payload, extra_headers=None):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -902,11 +1096,43 @@ class RouterHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self._send_cors_headers()
+        if CORS_ALLOW_ORIGIN:
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, X-Session-Id, X-Conversation-Id",
+            )
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    @staticmethod
+    def _probe_backends_parallel(backends, endpoints, timeout=2.5):
+        """Fetch one or more JSON endpoints across enabled backends concurrently."""
+        enabled_items = [
+            (bname, binfo)
+            for bname, binfo in backends.items()
+            if is_enabled(binfo) and binfo.get("url")
+        ]
+        results = {}
+        if not enabled_items:
+            return results
+
+        def _fetch(bname, burl):
+            out = {}
+            for ep in endpoints:
+                out[ep] = backend_get_json(burl, ep, timeout=timeout, quiet=True)
+            return bname, out
+
+        with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
+            futs = [pool.submit(_fetch, bname, binfo["url"]) for bname, binfo in enabled_items]
+            for fut in as_completed(futs):
+                try:
+                    bname, data = fut.result()
+                    results[bname] = data
+                except Exception:
+                    pass
+        return results
 
     def do_GET(self):
         cfg = load_config()
@@ -916,25 +1142,20 @@ class RouterHandler(BaseHTTPRequestHandler):
         pools = cfg.get("pools", {})
 
         if path in ("/", "/health"):
+            probed = self._probe_backends_parallel(backends, ("/api/tags", "/api/ps"), timeout=2.5)
             backends_status = {}
             for bname, binfo in backends.items():
                 enabled = is_enabled(binfo)
-                if enabled:
-                    try:
-                        tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
-                        ps = backend_get_json(binfo["url"], "/api/ps", timeout=2.5)
-                    except Exception as e:
-                        tags, ps = None, None
-                        print(f"Error checking backend {bname}: {e}", file=sys.stderr)
-                else:
-                    tags, ps = None, None
+                pdata = probed.get(bname, {}) if enabled else {}
+                tags = pdata.get("/api/tags")
+                ps = pdata.get("/api/ps")
                 in_flight, cooldown_remaining, m = _backend_runtime_stats(bname)
                 ema_lat = m.get("ema_latency_s")
                 ema_ttft = m.get("ema_ttft_s")
                 backends_status[bname] = {
                     "type": binfo.get("type", "http"),
                     "enabled": enabled,
-                    "url": binfo["url"],
+                    "url": binfo.get("url", ""),
                     "description": binfo.get("description", ""),
                     "online": tags is not None,
                     "in_flight": in_flight,
@@ -1012,7 +1233,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                         }
                     )
             for role_name, role in roles.items():
-                binfo = backends.get(role["backend"])
+                binfo = backends.get(role.get("backend"))
                 if binfo and is_enabled(binfo):
                     items.append(
                         {
@@ -1022,14 +1243,11 @@ class RouterHandler(BaseHTTPRequestHandler):
                             "owned_by": f"{role['backend']}:{role['model']}",
                         }
                     )
+            probed = self._probe_backends_parallel(backends, ("/api/tags",), timeout=2.5)
             for bname, binfo in backends.items():
                 if not is_enabled(binfo):
                     continue
-                try:
-                    tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
-                except Exception as e:
-                    tags = None
-                    print(f"Error checking backend {bname}: {e}", file=sys.stderr)
+                tags = probed.get(bname, {}).get("/api/tags")
                 if tags:
                     for m in tags.get("models", []):
                         items.append(
@@ -1060,7 +1278,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                         }
                     )
             for role_name, role in roles.items():
-                binfo = backends.get(role["backend"])
+                binfo = backends.get(role.get("backend"))
                 if binfo and is_enabled(binfo):
                     models.append(
                         {
@@ -1072,14 +1290,11 @@ class RouterHandler(BaseHTTPRequestHandler):
                             },
                         }
                     )
+            probed = self._probe_backends_parallel(backends, ("/api/tags",), timeout=2.5)
             for bname, binfo in backends.items():
                 if not is_enabled(binfo):
                     continue
-                try:
-                    tags = backend_get_json(binfo["url"], "/api/tags", timeout=2.5)
-                except Exception as e:
-                    tags = None
-                    print(f"Error checking backend {bname}: {e}", file=sys.stderr)
+                tags = probed.get(bname, {}).get("/api/tags")
                 if tags:
                     for m in tags.get("models", []):
                         entry = dict(m)
@@ -1091,14 +1306,11 @@ class RouterHandler(BaseHTTPRequestHandler):
 
         if path == "/api/ps":
             loaded = []
+            probed = self._probe_backends_parallel(backends, ("/api/ps",), timeout=2.5)
             for bname, binfo in backends.items():
                 if not is_enabled(binfo):
                     continue
-                try:
-                    ps = backend_get_json(binfo["url"], "/api/ps", timeout=2.5)
-                except Exception as e:
-                    ps = None
-                    print(f"Error checking backend {bname}: {e}", file=sys.stderr)
+                ps = probed.get(bname, {}).get("/api/ps")
                 if ps:
                     for m in ps.get("models", []):
                         entry = dict(m)
@@ -1110,12 +1322,8 @@ class RouterHandler(BaseHTTPRequestHandler):
 
         if path == "/api/version":
             for binfo in backends.values():
-                if is_enabled(binfo):
-                    try:
-                        v = backend_get_json(binfo["url"], "/api/version", timeout=2.0)
-                    except Exception as e:
-                        v = None
-                        print(f"Error checking backend {binfo['url']}: {e}", file=sys.stderr)
+                if is_enabled(binfo) and binfo.get("url"):
+                    v = backend_get_json(binfo["url"], "/api/version", timeout=2.0, quiet=True)
                     if v:
                         self._send_json(200, v)
                         return
@@ -1127,9 +1335,15 @@ class RouterHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         cfg = load_config()
         path = urllib.parse.urlparse(self.path).path
+        if path not in ALLOWED_POST_PATHS:
+            self.close_connection = True
+            self._send_json(403, {"error": f"Unsupported POST endpoint: {path}"})
+            return
+
         try:
             raw_body = self._read_request_body()
         except ValueError as exc:
+            self.close_connection = True
             self._send_json(400, {"error": f"Invalid request body framing: {exc}"})
             return
 
@@ -1139,9 +1353,13 @@ class RouterHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
             return
 
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "JSON request body must be an object"})
+            return
+
         model_key = "name" if path == "/api/show" and "name" in body else "model"
         requested_model = body.get(model_key, "")
-        if not requested_model:
+        if not isinstance(requested_model, str) or not requested_model.strip():
             self._send_json(400, {"error": f"Missing '{model_key}' field"})
             return
 
@@ -1152,214 +1370,230 @@ class RouterHandler(BaseHTTPRequestHandler):
             "/api/generate",
         ) else {}
 
-        candidates, pool_name, reasons, sticky_target, err = resolve_candidates_detailed(
+        candidates, pool_name, reasons, sticky_waited, err = _resolve_and_acquire_first(
             cfg, requested_model, req_info=req_info
         )
         if err or not candidates:
             self._send_json(503, {"error": err or "Backend unavailable", "model": requested_model})
             return
 
-        # 2A Sticky wait: if a KV-cache hot node is briefly busy, wait up to STICKY_WAIT_SECONDS before spilling over
-        sticky_waited = False
-        if sticky_target is not None and STICKY_WAIT_SECONDS > 0:
-            st_backend, st_max_conc = sticky_target
-            if _wait_for_backend_slot(st_backend, st_max_conc, timeout_s=STICKY_WAIT_SECONDS):
-                sticky_waited = True
-                candidates, pool_name, reasons, _, err = resolve_candidates_detailed(
-                    cfg, requested_model, req_info=req_info
-                )
-                if err or not candidates:
-                    self._send_json(503, {"error": err or "Backend unavailable", "model": requested_model})
-                    return
-
         attempts = []
         headers_sent = False
+        first_slot_held = True
 
-        for idx, (bname, burl, real_model, default_opts) in enumerate(candidates):
-            is_last = idx == len(candidates) - 1
-            route_reason = reasons.get((bname, real_model), "direct")
-            if sticky_waited and idx == 0 and "kv-hit" in route_reason:
-                route_reason += "+waited"
-            if idx > 0:
-                route_reason += f"+retry{idx}"
-            cand_body = dict(body)
-            cand_body[model_key] = real_model
+        try:
+            for idx, (bname, burl, real_model, default_opts) in enumerate(candidates):
+                is_last = idx == len(candidates) - 1
+                route_reason = reasons.get((bname, real_model), "direct")
+                if sticky_waited and idx == 0 and "kv-hit" in route_reason:
+                    route_reason += "+waited"
+                if idx > 0:
+                    route_reason += f"+retry{idx}"
+                cand_body = dict(body)
+                cand_body[model_key] = real_model
 
-            if path.startswith("/api/") and default_opts:
-                opts = dict(default_opts)
-                if isinstance(body.get("options"), dict):
-                    opts.update(body["options"])
-                cand_body["options"] = opts
+                if path.startswith("/api/") and default_opts:
+                    opts = dict(default_opts)
+                    if isinstance(body.get("options"), dict):
+                        opts.update(body["options"])
+                    cand_body["options"] = opts
 
-            forwarded_bytes = json.dumps(cand_body, ensure_ascii=False).encode("utf-8")
-            host, port = parse_url(burl)
-            conn = http.client.HTTPConnection(host, port, timeout=CONNECT_TIMEOUT)
-            _acquire_backend(bname)
-            t_req = time.monotonic()
+                forwarded_bytes = json.dumps(cand_body, ensure_ascii=False).encode("utf-8")
+                conn = _make_http_connection(burl, timeout=CONNECT_TIMEOUT)
+                if idx == 0:
+                    first_slot_held = False
+                else:
+                    _acquire_backend(bname)
+                t_req = time.monotonic()
 
-            try:
-                headers = {
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(forwarded_bytes)),
-                }
-                if "Authorization" in self.headers:
-                    headers["Authorization"] = self.headers["Authorization"]
+                try:
+                    headers = {
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(forwarded_bytes)),
+                    }
+                    if "Authorization" in self.headers:
+                        headers["Authorization"] = self.headers["Authorization"]
 
-                conn.connect()
-                if conn.sock is not None:
-                    conn.sock.settimeout(READ_TIMEOUT)
+                    conn.connect()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(READ_TIMEOUT)
 
-                conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
-                if not _wait_upstream_or_client_disconnect(self.connection, conn.sock, READ_TIMEOUT):
-                    self.close_connection = True
-                    self.log_message(
-                        "client disconnected during %s -> %s:%s (aborted after %.2fs)",
-                        path,
-                        bname,
-                        real_model,
-                        time.monotonic() - t_req,
-                    )
-                    return
-                resp = conn.getresponse()
-                ttft_s = time.monotonic() - t_req
+                    conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
+                    if not _wait_upstream_or_client_disconnect(self.connection, conn.sock, READ_TIMEOUT):
+                        self.close_connection = True
+                        self.log_message(
+                            "client disconnected during %s -> %s:%s (aborted after %.2fs)",
+                            path,
+                            bname,
+                            real_model,
+                            time.monotonic() - t_req,
+                        )
+                        return
+                    resp = conn.getresponse()
+                    ttft_s = time.monotonic() - t_req
 
-                if pool_name and not is_last and resp.status in (404, 500, 502, 503, 504):
-                    resp.read()
-                    if resp.status >= 500:
-                        _mark_unhealthy(bname)
+                    if pool_name and not is_last and resp.status in (404, 500, 502, 503, 504):
+                        resp.read()
+                        if resp.status >= 500:
+                            _mark_unhealthy(bname)
+                        _record_metric(
+                            bname,
+                            resp.status,
+                            time.monotonic() - t_req,
+                            ttft_s=ttft_s,
+                            model=real_model,
+                            path=path,
+                            requested=requested_model,
+                            pool=pool_name,
+                            reason=route_reason,
+                        )
+                        attempts.append(f"{bname} ({burl}): HTTP {resp.status}")
+                        self.log_message(
+                            "Pool '%s' failover: %s returned HTTP %s, trying next candidate",
+                            pool_name,
+                            bname,
+                            resp.status,
+                        )
+                        continue
+
+                    if resp.status < 500:
+                        _mark_healthy(bname)
+
+                    self.send_response(resp.status)
+                    content_type = resp.getheader("Content-Type") or "application/json"
+                    self.send_header("Content-Type", content_type)
+                    self._send_cors_headers()
+                    self.send_header("X-LLM-Backend", bname)
+                    self.send_header("X-LLM-Model", real_model)
+                    self.send_header("X-LLM-Route-Reason", route_reason)
+                    if pool_name:
+                        self.send_header("X-LLM-Pool", pool_name)
+
+                    resp_len = resp.getheader("Content-Length")
+                    if resp_len is not None:
+                        self.send_header("Content-Length", resp_len)
+                        self.end_headers()
+                        headers_sent = True
+                        while True:
+                            chunk = resp.read(8192)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    elif self.request_version == "HTTP/1.0":
+                        self.close_connection = True
+                        self.end_headers()
+                        headers_sent = True
+                        while True:
+                            if _client_disconnected(self.connection):
+                                return
+                            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    else:
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        headers_sent = True
+                        while True:
+                            if _client_disconnected(self.connection):
+                                self.close_connection = True
+                                return
+                            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                            if not chunk:
+                                break
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                            self.wfile.write(chunk)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    total_s = time.monotonic() - t_req
+                    if resp.status < 400:
+                        binfo = (cfg.get("backends") or {}).get(bname) or {}
+                        _record_vram_warm(bname, real_model, vram_constrained=binfo.get("vram_constrained", True) is not False)
+                        if pool_name and req_info.get("prefix_hash"):
+                            _record_prefix_affinity(req_info["prefix_hash"], bname, real_model)
                     _record_metric(
                         bname,
                         resp.status,
-                        time.monotonic() - t_req,
+                        total_s,
                         ttft_s=ttft_s,
                         model=real_model,
                         path=path,
                         requested=requested_model,
                         pool=pool_name,
+                        reason=route_reason,
                     )
-                    attempts.append(f"{bname} ({burl}): HTTP {resp.status}")
+                    pool_tag = f" [pool:{pool_name}]" if pool_name else ""
                     self.log_message(
-                        "Pool '%s' failover: %s returned HTTP %s, trying next candidate",
-                        pool_name,
+                        "route %s model=%s%s -> %s:%s HTTP %d (reason=%s, ttft=%.2fs, total=%.2fs)",
+                        path,
+                        requested_model,
+                        pool_tag,
                         bname,
+                        real_model,
                         resp.status,
+                        route_reason,
+                        ttft_s,
+                        total_s,
                     )
-                    continue
-
-                if resp.status < 500:
-                    _mark_healthy(bname)
-
-                self.send_response(resp.status)
-                content_type = resp.getheader("Content-Type") or "application/json"
-                self.send_header("Content-Type", content_type)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("X-LLM-Backend", bname)
-                self.send_header("X-LLM-Model", real_model)
-                self.send_header("X-LLM-Route-Reason", route_reason)
-                if pool_name:
-                    self.send_header("X-LLM-Pool", pool_name)
-
-                resp_len = resp.getheader("Content-Length")
-                if resp_len is not None:
-                    self.send_header("Content-Length", resp_len)
-                    self.end_headers()
-                    headers_sent = True
-                    while True:
-                        chunk = resp.read(8192)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                else:
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    headers_sent = True
-                    while True:
-                        chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
-                        if not chunk:
-                            break
-                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
-                        self.wfile.write(chunk)
-                        self.wfile.write(b"\r\n")
-                        self.wfile.flush()
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                total_s = time.monotonic() - t_req
-                if resp.status < 400:
-                    binfo = (cfg.get("backends") or {}).get(bname) or {}
-                    _record_vram_warm(bname, real_model, vram_constrained=binfo.get("vram_constrained", True) is not False)
-                    if pool_name and req_info.get("prefix_hash"):
-                        _record_prefix_affinity(req_info["prefix_hash"], bname, real_model)
-                _record_metric(
-                    bname,
-                    resp.status,
-                    total_s,
-                    ttft_s=ttft_s,
-                    model=real_model,
-                    path=path,
-                    requested=requested_model,
-                    pool=pool_name,
-                    reason=route_reason,
-                )
-                pool_tag = f" [pool:{pool_name}]" if pool_name else ""
-                self.log_message(
-                    "route %s model=%s%s -> %s:%s HTTP %d (reason=%s, ttft=%.2fs, total=%.2fs)",
-                    path,
-                    requested_model,
-                    pool_tag,
-                    bname,
-                    real_model,
-                    resp.status,
-                    route_reason,
-                    ttft_s,
-                    total_s,
-                )
-                return
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
-                return
-            except Exception as exc:
-                if headers_sent:
                     return
-                _mark_unhealthy(bname)
-                _record_metric(
-                    bname,
-                    502,
-                    time.monotonic() - t_req,
-                    model=real_model,
-                    path=path,
-                    requested=requested_model,
-                    pool=pool_name,
-                )
-                attempts.append(f"{bname} ({burl}): {exc}")
-                if pool_name and not is_last:
-                    self.log_message(
-                        "Pool '%s' failover: %s failed (%s), trying next candidate",
-                        pool_name,
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    return
+                except Exception as exc:
+                    if headers_sent:
+                        self.close_connection = True
+                        return
+                    _mark_unhealthy(bname)
+                    _record_metric(
                         bname,
-                        exc,
-                    )
-                    continue
-                try:
-                    self._send_json(
                         502,
-                        {
-                            "error": (
-                                f"All candidates failed for pool '{pool_name}': {'; '.join(attempts)}"
-                                if pool_name
-                                else f"Backend '{bname}' ({burl}) unreachable: {exc}"
-                            ),
-                            "backend": bname,
-                            "model": real_model,
-                            "pool": pool_name,
-                        },
+                        time.monotonic() - t_req,
+                        model=real_model,
+                        path=path,
+                        requested=requested_model,
+                        pool=pool_name,
+                        reason=route_reason,
                     )
-                except Exception:
-                    pass
-                return
-            finally:
-                _release_backend(bname)
-                conn.close()
+                    attempts.append(f"{bname} ({burl}): {exc}")
+                    if pool_name and not is_last:
+                        self.log_message(
+                            "Pool '%s' failover: %s failed (%s), trying next candidate",
+                            pool_name,
+                            bname,
+                            exc,
+                        )
+                        continue
+                    try:
+                        self._send_json(
+                            502,
+                            {
+                                "error": (
+                                    f"All candidates failed for pool '{pool_name}': {'; '.join(attempts)}"
+                                    if pool_name
+                                    else f"Backend '{bname}' ({burl}) unreachable: {exc}"
+                                ),
+                                "backend": bname,
+                                "model": real_model,
+                                "pool": pool_name,
+                            },
+                        )
+                    except Exception:
+                        pass
+                    return
+                finally:
+                    _release_backend(bname)
+                    conn.close()
+        finally:
+            if first_slot_held:
+                _release_backend(candidates[0][0])
+
+
+class _RouterServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 
 def main():
@@ -1373,7 +1607,17 @@ def main():
     if VRAM_POLL_INTERVAL > 0:
         vp = threading.Thread(target=_vram_poller_loop, args=(stop_event,), daemon=True)
         vp.start()
-    server = ThreadingHTTPServer((host, port), RouterHandler)
+    server = _RouterServer((host, port), RouterHandler)
+
+    def _handle_sigterm(signum, frame):
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (ValueError, OSError):
+        pass
+
     print(f"llm-stack router listening on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
@@ -1381,6 +1625,7 @@ def main():
         pass
     finally:
         stop_event.set()
+        _reap_watchdog_procs()
         server.server_close()
 
 

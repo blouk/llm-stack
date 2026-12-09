@@ -25,22 +25,32 @@ def stream_chat(cfg, role, messages, think=None):
     )
     full_text = []
     stats = {}
-    with urllib.request.urlopen(req, timeout=600.0) as r:
-        backend = r.headers.get("X-LLM-Backend", "?")
-        model = r.headers.get("X-LLM-Model", "?")
-        print(f"\033[2m[{role} -> {backend}:{model}]\033[0m", flush=True)
-        for line in r:
-            if not line.strip():
-                continue
-            chunk = json.loads(line.decode("utf-8"))
-            content = chunk.get("message", {}).get("content", "")
-            if content:
-                sys.stdout.write(content)
-                sys.stdout.flush()
-                full_text.append(content)
-            if chunk.get("done"):
-                stats = chunk
-        print()
+    try:
+        with urllib.request.urlopen(req, timeout=600.0) as r:
+            backend = r.headers.get("X-LLM-Backend", "?")
+            model = r.headers.get("X-LLM-Model", "?")
+            print(f"\033[2m[{role} -> {backend}:{model}]\033[0m", flush=True)
+            for line in r:
+                if not line.strip():
+                    continue
+                chunk = json.loads(line.decode("utf-8"))
+                content = chunk.get("message", {}).get("content", "")
+                if content:
+                    sys.stdout.write(content)
+                    sys.stdout.flush()
+                    full_text.append(content)
+                if chunk.get("done"):
+                    stats = chunk
+            print()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code} from router for '{role}': {detail or exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Connection error to router at {rurl}: {exc.reason}") from exc
     eval_count = stats.get("eval_count", 0)
     eval_ns = stats.get("eval_duration", 0)
     if eval_count and eval_ns:
@@ -52,18 +62,23 @@ def stream_chat(cfg, role, messages, think=None):
 def cmd_test(target_roles):
     cfg = load_config()
     rurl = router_url(cfg)
+    if not http_is_up(f"{rurl}/health") and not ensure_router_running(cfg):
+        print("Error: could not start llm-stack router.")
+        sys.exit(1)
     backends = cfg.get("backends", {})
     roles = cfg.get("roles", {})
 
     if not target_roles:
         defaults = [
             r
-            for r in ("code-fast", "lou-fast", "architect-14b")
-            if r in roles and is_enabled(backends.get(roles[r]["backend"], {}))
+            for r in ("chat-general", "code-fast", "architect-14b")
+            if r in roles
+            and roles[r].get("backend") in backends
+            and is_enabled(backends[roles[r]["backend"]])
         ]
         seen_backends = {roles[r]["backend"] for r in defaults}
         for rname, rinfo in roles.items():
-            b = rinfo["backend"]
+            b = rinfo.get("backend")
             if b not in seen_backends and b in backends and is_enabled(backends[b]):
                 defaults.append(rname)
                 seen_backends.add(b)
@@ -166,7 +181,7 @@ def _is_known_target(cfg, token):
 def _pick_default_ask_target(cfg):
     pools = cfg.get("pools", {})
     roles = cfg.get("roles", {})
-    for candidate in ("auto-agent", "chat-general", "auto-code", "code-fast"):
+    for candidate in ("auto", "auto-agent", "chat-general", "auto-code", "code-fast"):
         if candidate in pools or candidate in roles:
             return candidate
     if pools:
@@ -176,30 +191,41 @@ def _pick_default_ask_target(cfg):
     return "code-fast"
 
 
-def resolve_ask_args(cfg, tokens):
+def _pick_delegate_target(cfg, preferred):
+    pools = cfg.get("pools", {})
+    roles = cfg.get("roles", {})
+    for candidate in preferred:
+        if candidate in pools or candidate in roles:
+            return candidate
+    return _pick_default_ask_target(cfg)
+
+
+def resolve_ask_args(cfg, tokens, has_stdin=False):
     """Resolve optional leading role/pool/<node>/<model> in `llm-stack ask [target] <prompt...>`."""
     if not tokens:
         return _pick_default_ask_target(cfg), ""
     if len(tokens) >= 2 and _is_known_target(cfg, tokens[0]):
         return tokens[0], " ".join(tokens[1:])
+    if len(tokens) == 1 and has_stdin and _is_known_target(cfg, tokens[0]):
+        return tokens[0], ""
     return _pick_default_ask_target(cfg), " ".join(tokens)
 
 
 def cmd_ask(role_or_tokens, prompt_parts=None):
     cfg = load_config()
-    if prompt_parts is None:
-        tokens = list(role_or_tokens) if isinstance(role_or_tokens, (list, tuple)) else [str(role_or_tokens)]
-        role, prompt = resolve_ask_args(cfg, tokens)
-    else:
-        role = role_or_tokens
-        prompt = " ".join(prompt_parts)
-
     stdin_txt = ""
     if not sys.stdin.isatty():
         try:
             stdin_txt = sys.stdin.read().strip()
         except Exception:
             stdin_txt = ""
+
+    if prompt_parts is None:
+        tokens = list(role_or_tokens) if isinstance(role_or_tokens, (list, tuple)) else [str(role_or_tokens)]
+        role, prompt = resolve_ask_args(cfg, tokens, has_stdin=bool(stdin_txt))
+    else:
+        role = role_or_tokens
+        prompt = " ".join(prompt_parts)
 
     if stdin_txt:
         full_prompt = f"{prompt}\n\n```\n{stdin_txt}\n```" if prompt else stdin_txt
@@ -214,7 +240,11 @@ def cmd_ask(role_or_tokens, prompt_parts=None):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
 
-    stream_chat(cfg, role, [{"role": "user", "content": full_prompt}])
+    try:
+        stream_chat(cfg, role, [{"role": "user", "content": full_prompt}])
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_delegate(task_parts):
@@ -223,31 +253,37 @@ def cmd_delegate(task_parts):
         print("Error: could not start llm-stack router.")
         sys.exit(1)
     task = " ".join(task_parts)
-    print("=== STAGE 1: Architect Sub-Agent (architect-14b) ===")
-    plan = stream_chat(
-        cfg,
-        "architect-14b",
-        [
-            {
-                "role": "system",
-                "content": "You are a concise software architect. Produce a short technical plan (max 5 bullet points) and key edge cases to handle, without writing full code.",
-            },
-            {"role": "user", "content": task},
-        ],
-    )
-    print("\n=== STAGE 2: Fast Coding Agent (code-fast) ===")
-    stream_chat(
-        cfg,
-        "code-fast",
-        [
-            {
-                "role": "system",
-                "content": "You are an expert developer. Implement the task cleanly following the provided architecture plan.",
-            },
-            {
-                "role": "user",
-                "content": f"Task:\n{task}\n\nApproved architecture plan:\n{plan}\n\nWrite the complete, clean implementation.",
-            },
-        ],
-    )
+    arch_target = _pick_delegate_target(cfg, ("auto-architect", "architect-14b", "auto", "auto-agent"))
+    code_target = _pick_delegate_target(cfg, ("auto-code", "code-fast", "auto", "chat-general"))
+    try:
+        print(f"=== STAGE 1: Architect Sub-Agent ({arch_target}) ===")
+        plan = stream_chat(
+            cfg,
+            arch_target,
+            [
+                {
+                    "role": "system",
+                    "content": "You are a concise software architect. Produce a short technical plan (max 5 bullet points) and key edge cases to handle, without writing full code.",
+                },
+                {"role": "user", "content": task},
+            ],
+        )
+        print(f"\n=== STAGE 2: Fast Coding Agent ({code_target}) ===")
+        stream_chat(
+            cfg,
+            code_target,
+            [
+                {
+                    "role": "system",
+                    "content": "You are an expert developer. Implement the task cleanly following the provided architecture plan.",
+                },
+                {
+                    "role": "user",
+                    "content": f"Task:\n{task}\n\nApproved architecture plan:\n{plan}\n\nWrite the complete, clean implementation.",
+                },
+            ],
+        )
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 

@@ -1,7 +1,11 @@
 """Unit tests for router.py (HTTP framing, routing, pool strategies, metrics, failover)."""
 
+import http.client
 import io
+import json
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 import router
@@ -54,6 +58,23 @@ class TestRouterFraming(unittest.TestCase):
         ):
             h.handle_one_request()
         self.assertTrue(h.close_connection)
+
+    def test_truncated_and_oversized_body_raises(self):
+        with self.assertRaises(ValueError):
+            _make_handler({"Content-Length": "20"}, b"short")._read_request_body()
+        with mock.patch.object(router, "MAX_REQUEST_BODY_BYTES", 8):
+            with self.assertRaises(ValueError):
+                _make_handler({"Content-Length": "16"}, b"x" * 16)._read_request_body()
+
+    def test_https_connection_factory(self):
+        c_http = router._make_http_connection("http://127.0.0.1:11434", timeout=2.0)
+        c_https = router._make_http_connection("https://ollama.example.com:8443", timeout=2.0)
+        self.assertIsInstance(c_http, http.client.HTTPConnection)
+        self.assertNotIsInstance(c_http, http.client.HTTPSConnection)
+        self.assertIsInstance(c_https, http.client.HTTPSConnection)
+        self.assertEqual(c_https.port, 8443)
+        c_http.close()
+        c_https.close()
 
 
 class TestRouterPoolsAndMetrics(unittest.TestCase):
@@ -109,6 +130,157 @@ class TestRouterPoolsAndMetrics(unittest.TestCase):
         c2, _, _ = router.resolve_candidates(self.cfg, "p-rr")
         self.assertEqual([c[0] for c in c1], ["a", "b"])
         self.assertEqual([c[0] for c in c2], ["b", "a"])
+
+    def test_4xx_does_not_pollute_ema_latency(self):
+        router._record_metric("a", 200, 10.0, ttft_s=1.0, model="m:7b")
+        router._record_metric("a", 404, 0.005, ttft_s=0.002, model="m:7b")
+        _, _, m = router._backend_runtime_stats("a")
+        self.assertAlmostEqual(m["ema_latency_s"], 10.0)
+        self.assertAlmostEqual(m["ema_ttft_s"], 1.0)
+
+    def test_latest_tag_normalization_avoids_false_swap_penalty(self):
+        router._vram_loaded["a"] = {"qwen3:latest"}
+        self.assertTrue(router._is_model_warm(router._vram_loaded["a"], "qwen3"))
+        self.assertTrue(router._is_model_warm(router._vram_loaded["a"], "qwen3:latest"))
+        self.assertFalse(router._is_model_warm(router._vram_loaded["a"], "qwen3:8b"))
+
+    def test_atomic_slot_reservation_prevents_double_booking(self):
+        c1, _, _, _, err1 = router._resolve_and_acquire_first(self.cfg, "p-least")
+        c2, _, _, _, err2 = router._resolve_and_acquire_first(self.cfg, "p-least")
+        try:
+            self.assertIsNone(err1)
+            self.assertIsNone(err2)
+            self.assertEqual(c1[0][0], "a")
+            self.assertEqual(c2[0][0], "b")
+            self.assertEqual(router._in_flight.get("a"), 1)
+            self.assertEqual(router._in_flight.get("b"), 1)
+        finally:
+            router._release_backend(c1[0][0])
+            router._release_backend(c2[0][0])
+
+
+class TestRouterSecurityAndFailover(unittest.TestCase):
+    def setUp(self):
+        router._metrics.clear()
+        router._in_flight.clear()
+        router._unhealthy_until.clear()
+        router._recent_requests.clear()
+        router._vram_loaded.clear()
+        router._prefix_affinity.clear()
+
+    def test_post_allowlist_cors_non_dict_and_pool_failover(self):
+        class FakeBackend(BaseHTTPRequestHandler):
+            mode = "ok"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/tags":
+                    data = json.dumps({"models": [{"name": "m:7b"}]}).encode()
+                elif self.path == "/api/ps":
+                    data = json.dumps({"models": [{"name": "m:7b"}]}).encode()
+                else:
+                    data = json.dumps({"version": "0.9.0"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                if self.mode == "fail500":
+                    data = json.dumps({"error": "boom"}).encode()
+                    self.send_response(500)
+                else:
+                    data = json.dumps({"message": {"content": "from-b"}}).encode()
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        class FailBackend(FakeBackend):
+            mode = "fail500"
+
+        class OkBackend(FakeBackend):
+            mode = "ok"
+
+        srv_a = ThreadingHTTPServer(("127.0.0.1", 0), FailBackend)
+        srv_b = ThreadingHTTPServer(("127.0.0.1", 0), OkBackend)
+        r_srv = router._RouterServer(("127.0.0.1", 0), router.RouterHandler)
+        cfg = {
+            "default_backend": "a",
+            "backends": {
+                "a": {"url": f"http://127.0.0.1:{srv_a.server_address[1]}", "enabled": True},
+                "b": {"url": f"http://127.0.0.1:{srv_b.server_address[1]}", "enabled": True},
+            },
+            "roles": {
+                "ra": {"backend": "a", "model": "m:7b"},
+                "rb": {"backend": "b", "model": "m:7b"},
+            },
+            "pools": {
+                "p-fail": {"strategy": "failover", "targets": ["ra", "rb"]},
+            },
+        }
+        for s in (srv_a, srv_b, r_srv):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        r_port = r_srv.server_address[1]
+        try:
+            with mock.patch.object(router, "load_config", return_value=cfg):
+                # 1. Disallowed management POST path -> 403 and no wildcard CORS by default
+                conn = http.client.HTTPConnection("127.0.0.1", r_port, timeout=5)
+                conn.request("POST", "/api/pull", body=b'{"model":"evil"}', headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+                conn.close()
+
+                # 2. Non-object JSON body -> 400
+                conn = http.client.HTTPConnection("127.0.0.1", r_port, timeout=5)
+                conn.request("POST", "/api/chat", body=b"[1, 2, 3]", headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400)
+                conn.close()
+
+                # 3. Pool failover on HTTP 500 -> automatically succeeds on backend b
+                conn = http.client.HTTPConnection("127.0.0.1", r_port, timeout=5)
+                conn.request("POST", "/api/chat", body=b'{"model":"p-fail"}', headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode())
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("X-LLM-Backend"), "b")
+                self.assertEqual(body["message"]["content"], "from-b")
+                conn.close()
+
+                # 4. GET endpoints (/health, /stats, /v1/models, /api/tags, /api/ps)
+                for ep in ("/health", "/stats", "/v1/models", "/api/tags", "/api/ps"):
+                    conn = http.client.HTTPConnection("127.0.0.1", r_port, timeout=5)
+                    conn.request("GET", ep)
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode())
+                    self.assertEqual(resp.status, 200, f"GET {ep} failed")
+                    self.assertIsInstance(data, dict)
+                    conn.close()
+
+                # 5. Opt-in CORS header via CORS_ALLOW_ORIGIN
+                with mock.patch.object(router, "CORS_ALLOW_ORIGIN", "http://localhost:3000"):
+                    conn = http.client.HTTPConnection("127.0.0.1", r_port, timeout=5)
+                    conn.request("OPTIONS", "/v1/chat/completions")
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 204)
+                    self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "http://localhost:3000")
+                    self.assertIn("X-Session-Id", resp.getheader("Access-Control-Allow-Headers") or "")
+                    conn.close()
+        finally:
+            for s in (r_srv, srv_a, srv_b):
+                s.shutdown()
+                s.server_close()
 
 
 if __name__ == "__main__":

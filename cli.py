@@ -11,13 +11,32 @@ Unified CLI entry point for llm-stack:
 import argparse
 import time
 
-from llm_stack.core import *  # noqa: F401,F403
-from llm_stack.nodes import *  # noqa: F401,F403
-from llm_stack.autoconfig import *  # noqa: F401,F403
-from llm_stack.opencode import *  # noqa: F401,F403
-from llm_stack.chat import *  # noqa: F401,F403
-from llm_stack.review import *  # noqa: F401,F403
-from llm_stack.fix import *  # noqa: F401,F403
+from llm_stack.autoconfig import cmd_auto, cmd_sync
+from llm_stack.chat import cmd_ask, cmd_delegate, cmd_test, cmd_warmup
+from llm_stack.core import VALID_POOL_STRATEGIES
+from llm_stack.fix import cmd_fix
+from llm_stack.nodes import (
+    cmd_doctor,
+    cmd_logs,
+    cmd_model_list,
+    cmd_model_sync_ctx,
+    cmd_node_add,
+    cmd_node_list,
+    cmd_node_remove,
+    cmd_node_toggle,
+    cmd_pool_add,
+    cmd_pool_list,
+    cmd_pool_remove,
+    cmd_role_add,
+    cmd_role_list,
+    cmd_role_remove,
+    cmd_start,
+    cmd_stats,
+    cmd_status,
+    cmd_stop,
+)
+from llm_stack.opencode import cmd_opencode_init, cmd_opencode_status, cmd_opencode_wrapper
+from llm_stack.review import cmd_review
 
 
 def build_parser():
@@ -79,7 +98,7 @@ def build_parser():
     p_rev.add_argument("--ext", nargs="+", help="Filter directory files by extension (e.g. --ext py sh)")
     p_rev.add_argument(
         "--synth-role",
-        help="Force a specific role or <node>/<model> for final ground-truth synthesis (e.g. nwi-glm, architect-14b)",
+        help="Force a specific role or <node>/<model> for final ground-truth synthesis (e.g. laptop-deep, architect-14b)",
     )
     p_rev.add_argument("--no-static", action="store_true", help="Disable static analysis pre-pass (ast/ruff/shellcheck/json)")
     p_rev.add_argument(
@@ -167,7 +186,7 @@ def build_parser():
 
     p_radd = rsub.add_parser("add", help="Add or update a role")
     p_radd.add_argument("role", help="Role name (e.g. chat-mac, big-32b)")
-    p_radd.add_argument("node", help="Target machine name (e.g. local, lou, gpu2)")
+    p_radd.add_argument("node", help="Target machine name (e.g. local, gpu2, laptop)")
     p_radd.add_argument("model", help="Exact Ollama model name on that machine")
     p_radd.add_argument("--ctx", type=int, default=8192, help="Default num_ctx context length (default: 8192)")
     p_radd.add_argument("--desc", default="", help="Role description")

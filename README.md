@@ -91,8 +91,8 @@ Example output:
 Dispatching 14 chunks across 3 node(s) (dynamic work-stealing)...
   [1/14]  [OK] local (code-fast) | cli.py (lines 1-397)  | 6 tok @ 84.3 tok/s (2.5s)
   ...
-  [13/14] [OK] local (code-fast) | cli.py (lines 388-758) [rescued from lou] | 6 tok @ 86.3 tok/s (2.1s)
-  [14/14] [OK] local (code-fast) | cli.py (lines 749-1046) [rescued from nwi-laptop] | 6 tok @ 85.3 tok/s (2.1s)
+  [13/14] [OK] local (code-fast) | cli.py (lines 388-758) [rescued from gpu2] | 6 tok @ 86.3 tok/s (2.1s)
+  [14/14] [OK] local (code-fast) | cli.py (lines 749-1046) [rescued from laptop] | 6 tok @ 85.3 tok/s (2.1s)
 
 ================ CHUNKED SYNTHESIS (via local / code-fast) ================
 No concrete bugs were found.
@@ -151,8 +151,8 @@ Example `llm-stack stats` output:
 --- Backends ---
   NODE         STATE     SLOT  REQS ERRS    TTFT     LAT  WARM VRAM
   local        ON         0/1    42    0   0.36s   1.92s  qwen3:8b-16k
-  lou          ON         0/1     7    0   1.40s   9.85s  qwen2.5-coder:7b-8k
-  nwi-laptop   ON         0/1     3    0   2.10s  18.40s  glm-4.7-flash:16k
+  gpu2         ON         0/1     7    0   1.40s   9.85s  qwen2.5-coder:7b-8k
+  laptop       ON         0/1     3    0   2.10s  18.40s  glm-4.7-flash:16k
 ```
 
 The router also runs a background SSH watchdog (configurable via `LLM_STACK_WATCHDOG_INTERVAL`, default `30s`) that automatically reopens dropped SSH tunnels after sleep or network blips (using `autossh` if installed).

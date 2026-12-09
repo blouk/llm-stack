@@ -21,6 +21,7 @@ from .core import (
     http_post_json,
     is_enabled,
     load_config,
+    normalize_model_name,
     router_url,
 )
 from .nodes import _resolve_target_meta, ensure_router_running
@@ -136,23 +137,29 @@ def _discover_reviewers(cfg, explicit_roles=None, deep=False):
         if not installed:
             print(f"[skip] Node '{bname}' online but has no installed models")
             continue
+        installed_norm = {normalize_model_name(m) for m in installed}
 
         # 1. Explicit per-node review_role override if configured
         pref_role = binfo.get("review_role")
         if pref_role and pref_role in roles and roles[pref_role]["backend"] == bname:
             rinfo = roles[pref_role]
-            ctx = int(rinfo.get("options", {}).get("num_ctx", 8192))
-            reviewers.append(
-                {"node": bname, "target": pref_role, "model": rinfo["model"], "ctx": ctx}
-            )
-            continue
+            if rinfo.get("model") in installed or normalize_model_name(rinfo.get("model", "")) in installed_norm:
+                ctx = int(rinfo.get("options", {}).get("num_ctx", 8192))
+                reviewers.append(
+                    {"node": bname, "target": pref_role, "model": rinfo["model"], "ctx": ctx}
+                )
+                continue
 
         # 2. Best role configured for this machine whose model is installed
         auto_targets = set(((cfg.get("pools") or {}).get("auto") or {}).get("targets") or [])
         node_roles = [
             (rname, rinfo)
             for rname, rinfo in roles.items()
-            if rinfo.get("backend") == bname and rinfo.get("model") in installed
+            if rinfo.get("backend") == bname
+            and (
+                rinfo.get("model") in installed
+                or normalize_model_name(rinfo.get("model", "")) in installed_norm
+            )
         ]
         if node_roles:
             def _role_rank(item):
@@ -256,19 +263,22 @@ def _iter_directory_files(dirpath, exts=None):
     rel_paths = None
 
     # Prefer git ls-files inside a git repository to automatically respect .gitignore
-    probe = subprocess.run(
-        ["git", "-C", abs_dir, "rev-parse", "--is-inside-work-tree"],
-        capture_output=True,
-        text=True,
-    )
-    if probe.returncode == 0 and probe.stdout.strip() == "true":
-        ls_proc = subprocess.run(
-            ["git", "-C", abs_dir, "ls-files", "--cached", "--others", "--exclude-standard"],
+    try:
+        probe = subprocess.run(
+            ["git", "-C", abs_dir, "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             text=True,
         )
-        if ls_proc.returncode == 0:
-            rel_paths = [p for p in ls_proc.stdout.splitlines() if p.strip()]
+        if probe.returncode == 0 and probe.stdout.strip() == "true":
+            ls_proc = subprocess.run(
+                ["git", "-C", abs_dir, "ls-files", "--cached", "--others", "--exclude-standard"],
+                capture_output=True,
+                text=True,
+            )
+            if ls_proc.returncode == 0:
+                rel_paths = [p for p in ls_proc.stdout.splitlines() if p.strip()]
+    except FileNotFoundError:
+        rel_paths = None
 
     if rel_paths is None:
         rel_paths = []
@@ -536,6 +546,7 @@ def _split_large_item(name, numbered_text, max_chars, overlap_lines=10):
                 f"{outline_prefix}{body}"
             ),
             "partial_file": True,
+            "line_range": (start_no, end_no),
         })
 
         if end >= total_lines:
@@ -576,19 +587,22 @@ def _run_static_analysis(items):
                 by_file.setdefault(name, []).append(
                     f"- **{name}** (Line {exc.lineno}): [CRITICAL] Invalid JSON: {exc.msg}"
                 )
-        elif lower.endswith((".sh", ".bash")) or (
-            first_line.startswith("#!") and ("bash" in first_line or first_line.endswith("/sh"))
+        elif lower.endswith((".sh", ".bash")) or bool(
+            re.match(r"^#!.*\b(?:ba|da|a)?sh\b", first_line)
         ):
             if full_path:
                 sh_paths.append((name, full_path))
                 if shutil.which("bash"):
-                    proc = subprocess.run(["bash", "-n", full_path], capture_output=True, text=True, timeout=10)
-                    if proc.returncode != 0:
-                        msg = (proc.stderr or proc.stdout).strip().splitlines()[:3]
-                        for line in msg:
-                            by_file.setdefault(name, []).append(
-                                f"- **{name}** (Line 1): [CRITICAL] Shell syntax error: {line}"
-                            )
+                    try:
+                        proc = subprocess.run(["bash", "-n", full_path], capture_output=True, text=True, timeout=10)
+                        if proc.returncode != 0:
+                            msg = (proc.stderr or proc.stdout).strip().splitlines()[:3]
+                            for line in msg:
+                                by_file.setdefault(name, []).append(
+                                    f"- **{name}** (Line 1): [CRITICAL] Shell syntax error: {line}"
+                                )
+                    except Exception:
+                        pass
 
     if py_paths and shutil.which("ruff"):
         path_to_label = {fp: lbl for lbl, fp in py_paths}
@@ -600,7 +614,7 @@ def _run_static_analysis(items):
                 timeout=20,
             )
             for line in proc.stdout.splitlines():
-                m = re.match(r"^(.+?):(\d+):\d+:\s*([A-Z]\d+)\s+(.+)$", line.strip())
+                m = re.match(r"^(.+?):(\d+):\d+:\s*([A-Z]+\d+)\s+(.+)$", line.strip())
                 if m:
                     fp, ln, code, desc = m.groups()
                     lbl = path_to_label.get(os.path.abspath(fp), fp)
@@ -633,68 +647,101 @@ def _run_static_analysis(items):
     return by_file
 
 
+def _run_git(args):
+    """Run a git command safely; return CompletedProcess or None if git is unavailable."""
+    try:
+        return subprocess.run(["git"] + list(args), capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+
+
+def _get_uncommitted_diff():
+    """Return (label, diff_text) covering both staged and unstaged changes, or None."""
+    head_chk = _run_git(["rev-parse", "--verify", "--quiet", "HEAD"])
+    if head_chk is not None and head_chk.returncode == 0:
+        proc = _run_git(["diff", "HEAD"])
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+            # Distinguish staged-only vs working-tree/combined for clarity
+            unstaged = _run_git(["diff"])
+            has_unstaged = bool(unstaged and unstaged.returncode == 0 and unstaged.stdout.strip())
+            label = "git diff" if has_unstaged else "git diff (staged)"
+            return label, proc.stdout.strip()
+        return None
+
+    # Fallback for unborn repos without HEAD commit yet
+    parts = []
+    for cmd_args in (["diff"], ["diff", "--cached"]):
+        proc = _run_git(cmd_args)
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+            parts.append(proc.stdout.strip())
+    if parts:
+        return "git diff", "\n".join(parts)
+    return None
+
+
 def _try_resolve_git_target(target):
     """If target is a git range, branch, or commit ref, return (label, patch_text); else None."""
     if ".." in target:
-        proc = subprocess.run(["git", "diff", target], capture_output=True, text=True)
-        if proc.returncode == 0:
+        proc = _run_git(["diff", target])
+        if proc is not None and proc.returncode == 0:
             return f"git diff {target}", proc.stdout.strip()
         return None
 
     # Check if target is a local or origin branch name
     is_branch = False
     for ref_prefix in (f"refs/heads/{target}", f"refs/remotes/origin/{target}"):
-        chk = subprocess.run(["git", "show-ref", "--verify", "--quiet", ref_prefix])
-        if chk.returncode == 0:
+        chk = _run_git(["show-ref", "--verify", "--quiet", ref_prefix])
+        if chk is not None and chk.returncode == 0:
             is_branch = True
             break
 
     if is_branch:
-        proc = subprocess.run(["git", "diff", f"{target}...HEAD"], capture_output=True, text=True)
-        if proc.returncode == 0 and proc.stdout.strip():
+        proc = _run_git(["diff", f"{target}...HEAD"])
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
             return f"git diff {target}...HEAD", proc.stdout.strip()
         # Branch points at HEAD (e.g. `llm-stack review main` while on main): fall back to latest commit
-        show = subprocess.run(["git", "show", "--patch", "--format=", target], capture_output=True, text=True)
-        if show.returncode == 0 and show.stdout.strip():
+        show = _run_git(["show", "--patch", "--format=", target])
+        if show is not None and show.returncode == 0 and show.stdout.strip():
             return f"git commit {target}", show.stdout.strip()
         return None
 
     # Check if target is a commit/tag ref (e.g. HEAD~1, 0926d8f)
-    rev_chk = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{target}^{{commit}}"], capture_output=True, text=True)
-    if rev_chk.returncode == 0:
-        show = subprocess.run(["git", "show", "--patch", "--format=", target], capture_output=True, text=True)
-        if show.returncode == 0 and show.stdout.strip():
+    rev_chk = _run_git(["rev-parse", "--verify", "--quiet", f"{target}^{{commit}}"])
+    if rev_chk is not None and rev_chk.returncode == 0:
+        show = _run_git(["show", "--patch", "--format=", target])
+        if show is not None and show.returncode == 0 and show.stdout.strip():
             return f"git commit {target}", show.stdout.strip()
     return None
 
 
 def _auto_detect_git_review():
-    """Zero-arg default for `llm-stack review`: working diff -> staged diff -> branch diff -> HEAD commit."""
-    probe = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
-    if probe.returncode != 0 or probe.stdout.strip() != "true":
+    """Zero-arg default for `llm-stack review`: uncommitted diff -> branch diff -> HEAD commit."""
+    probe = _run_git(["rev-parse", "--is-inside-work-tree"])
+    if probe is None or probe.returncode != 0 or probe.stdout.strip() != "true":
         return None
 
-    # 1. Working tree or staged changes
-    for cmd_args, label in ((["git", "diff"], "git diff"), (["git", "diff", "--cached"], "git diff (staged)")):
-        proc = subprocess.run(cmd_args, capture_output=True, text=True)
-        if proc.returncode == 0 and proc.stdout.strip():
-            print(f"[auto] Reviewing uncommitted changes ({label})")
-            return label, proc.stdout.strip()
+    # 1. Working tree and/or staged changes
+    uncommitted = _get_uncommitted_diff()
+    if uncommitted is not None:
+        label, diff_txt = uncommitted
+        print(f"[auto] Reviewing uncommitted changes ({label})")
+        return label, diff_txt
 
     # 2. Feature branch diff against main/master
-    cur_branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+    br_proc = _run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    cur_branch = br_proc.stdout.strip() if br_proc else ""
     for base in ("main", "master"):
         if cur_branch and cur_branch != base:
-            chk = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{base}"])
-            if chk.returncode == 0:
-                proc = subprocess.run(["git", "diff", f"{base}...HEAD"], capture_output=True, text=True)
-                if proc.returncode == 0 and proc.stdout.strip():
+            chk = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{base}"])
+            if chk is not None and chk.returncode == 0:
+                proc = _run_git(["diff", f"{base}...HEAD"])
+                if proc is not None and proc.returncode == 0 and proc.stdout.strip():
                     print(f"[auto] Reviewing branch diff ({base}...HEAD)")
                     return f"git diff {base}...HEAD", proc.stdout.strip()
 
     # 3. Latest commit patch
-    show = subprocess.run(["git", "show", "--patch", "--format=", "HEAD"], capture_output=True, text=True)
-    if show.returncode == 0 and show.stdout.strip():
+    show = _run_git(["show", "--patch", "--format=", "HEAD"])
+    if show is not None and show.returncode == 0 and show.stdout.strip():
         print("[auto] Clean working tree; reviewing latest commit (HEAD)")
         return "git commit HEAD", show.stdout.strip()
     return None
@@ -704,21 +751,18 @@ def _collect_review_items(args):
     """Collect prioritized (label, numbered_text) items from auto-git, flags, git refs, stdin, files, and dirs."""
     items = []
     if args.diff:
-        proc = subprocess.run(["git", "diff"], capture_output=True, text=True)
-        diff_txt = proc.stdout.strip()
-        if not diff_txt:
-            proc_staged = subprocess.run(
-                ["git", "diff", "--cached"], capture_output=True, text=True
-            )
-            diff_txt = proc_staged.stdout.strip()
-        if not diff_txt:
+        uncommitted = _get_uncommitted_diff()
+        if uncommitted is None:
             print("Error: no changes found in git diff (working tree or staged).")
             sys.exit(1)
-        items.append(("git diff", diff_txt))
+        items.append(uncommitted)
 
     if getattr(args, "branch", None):
         ref = args.branch
-        proc = subprocess.run(["git", "diff", f"{ref}...HEAD"], capture_output=True, text=True)
+        proc = _run_git(["diff", f"{ref}...HEAD"])
+        if proc is None:
+            print("Error: git is not installed.")
+            sys.exit(1)
         if proc.returncode != 0:
             print(f"Error: git diff {ref}...HEAD failed: {proc.stderr.strip()}")
             sys.exit(1)
@@ -730,7 +774,10 @@ def _collect_review_items(args):
 
     if getattr(args, "commit", None):
         rev = args.commit
-        proc = subprocess.run(["git", "show", "--patch", "--format=", rev], capture_output=True, text=True)
+        proc = _run_git(["show", "--patch", "--format=", rev])
+        if proc is None:
+            print("Error: git is not installed.")
+            sys.exit(1)
         if proc.returncode != 0:
             print(f"Error: git show {rev} failed: {proc.stderr.strip()}")
             sys.exit(1)
@@ -763,6 +810,9 @@ def _collect_review_items(args):
         elif os.path.isfile(target):
             full = os.path.abspath(target)
             if full in seen_paths:
+                continue
+            if _is_binary_file(full):
+                print(f"[skip] Binary file ignored: '{target}'")
                 continue
             seen_paths.add(full)
             with open(full, "r", encoding="utf-8", errors="replace") as f:
@@ -999,6 +1049,41 @@ _BANNED_PRINT_LOGGING_RE = re.compile(
     re.IGNORECASE,
 )
 _BULLET_LINE_REF_RE = re.compile(r"^\s*[-*]\s+\*\*([^*]+)\*\*\s*\(Lines?\s+(\d+)")
+_STATIC_LINE_RE = re.compile(r"\(Lines?\s+(\d+)\)", re.IGNORECASE)
+_DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.MULTILINE)
+
+
+def _extract_diff_files(items):
+    """Extract existing file paths touched by git diff/commit items."""
+    paths = []
+    seen = set()
+    for label, txt in items:
+        if not label.startswith("git "):
+            continue
+        for m in _DIFF_GIT_PATH_RE.finditer(txt):
+            cand = m.group(2).strip()
+            if cand and cand != "/dev/null" and cand not in seen and os.path.isfile(cand):
+                seen.add(cand)
+                paths.append(cand)
+    return paths
+
+
+def _filter_static_for_chunk(static_lines, line_range):
+    """Keep only static diagnostics matching a partial chunk's (start_no, end_no) range."""
+    if not line_range:
+        return static_lines[:10]
+    start_no, end_no = line_range
+    matched = []
+    for line in static_lines:
+        m = _STATIC_LINE_RE.search(line)
+        if not m:
+            if start_no == 1:
+                matched.append(line)
+            continue
+        ln = int(m.group(1))
+        if start_no <= ln <= end_no:
+            matched.append(line)
+    return matched[:10]
 
 
 def _filter_review_noise(report, items):
@@ -1006,33 +1091,79 @@ def _filter_review_noise(report, items):
     if not report or not report.strip():
         return report
     line_counts = {}
+    base_counts = {}
+    base_line_counts = {}
     for name, numbered in items:
         count = len(numbered.splitlines())
         line_counts[name] = count
-        line_counts[os.path.basename(name)] = count
+        base = os.path.basename(name)
+        base_counts[base] = base_counts.get(base, 0) + 1
+        base_line_counts[base] = count
 
     kept_lines = []
     saw_bullet = False
     kept_bullet = False
+    dropping_bullet = False
     for line in report.splitlines():
+        is_top_bullet = bool(re.match(r"^[-*]\s+", line))
         is_bullet = bool(re.match(r"^\s*[-*]\s+", line))
+        if dropping_bullet:
+            # Drop indented continuation lines belonging to the filtered-out bullet
+            if line.strip() and line.startswith((" ", "\t")) and not is_top_bullet:
+                continue
+            dropping_bullet = False
+
         if is_bullet:
             saw_bullet = True
             if _BANNED_PRINT_LOGGING_RE.search(line):
+                dropping_bullet = True
                 continue
             m_ref = _BULLET_LINE_REF_RE.match(line)
             if m_ref:
                 fname = m_ref.group(1).strip()
                 lineno = int(m_ref.group(2))
-                max_ln = line_counts.get(fname) or line_counts.get(os.path.basename(fname))
+                max_ln = line_counts.get(fname)
+                if max_ln is None:
+                    base = os.path.basename(fname)
+                    if base_counts.get(base) == 1:
+                        max_ln = base_line_counts.get(base)
                 if max_ln is not None and (lineno < 1 or lineno > max_ln):
+                    dropping_bullet = True
                     continue
             kept_bullet = True
         kept_lines.append(line)
 
     if saw_bullet and not kept_bullet:
         return "No concrete bugs were found."
-    return "\n".join(kept_lines).strip()
+
+    # Prune headings left completely empty after dropping bullets
+    pruned = []
+    n_lines = len(kept_lines)
+    for idx, line in enumerate(kept_lines):
+        if re.match(r"^#{1,6}\s+", line.strip()):
+            has_body = False
+            for nxt in kept_lines[idx + 1 :]:
+                s = nxt.strip()
+                if not s:
+                    continue
+                if re.match(r"^#{1,6}\s+", s):
+                    break
+                has_body = True
+                break
+            if not has_body:
+                continue
+        pruned.append(line)
+
+    # Collapse consecutive blank lines created by removals
+    compact = []
+    prev_blank = False
+    for line in pruned:
+        is_blank = not line.strip()
+        if is_blank and prev_blank:
+            continue
+        compact.append(line)
+        prev_blank = is_blank
+    return "\n".join(compact).strip()
 
 
 def _post_json_cancellable(url, payload, timeout, cancel_event=None):
@@ -1070,7 +1201,7 @@ def cmd_review(args):
                 print(f"  [cap] {omitted_chunks} additional chunk(s) omitted by --max-chunks {args.max_chunks} (use --max-chunks 0 for unlimited)")
         if skipped_files:
             print(f"  [skipped] {', '.join(skipped_files)}")
-        sys.exit(0)
+        return
 
     cfg = load_config()
     rurl = router_url(cfg)
@@ -1115,8 +1246,9 @@ def cmd_review(args):
                     print(f"  {fl}")
             for ch in chunks:
                 ch_static = []
+                lrange = ch.get("line_range") if ch.get("partial_file") else None
                 for fname in ch["files"]:
-                    ch_static.extend(static_by_file.get(fname, [])[:10])
+                    ch_static.extend(_filter_static_for_chunk(static_by_file.get(fname, []), lrange))
                 if ch_static:
                     ch["text"] = (
                         "=== STATIC ANALYSIS DIAGNOSTICS (VERIFIED) ===\n"
@@ -1292,150 +1424,178 @@ def cmd_review(args):
 
         def _cancel_all_in_flight():
             for infl in in_flight.values():
-                for ev in infl.get("cancels", ()):
+                for ev in infl.get("cancels", {}).values():
                     ev.set()
 
         def _worker(rev):
             my_node = rev["node"]
-            while True:
-                job = None
-                rescued_from = None
-                my_cancel = None
-                with cond:
-                    while True:
-                        if stop_flag[0] or len(results_by_idx) >= total_chunks:
-                            stop_flag[0] = True
-                            _cancel_all_in_flight()
-                            active_threads[0] -= 1
-                            cond.notify_all()
-                            return
-
-                        # 1. Pick next pending chunk not avoiding this node
-                        pick_pos = None
-                        for pos, cand in enumerate(pending):
-                            if my_node not in cand["avoid_nodes"]:
-                                pick_pos = pos
-                                break
-                        if pick_pos is not None:
-                            job = pending.pop(pick_pos)
-                            my_cancel = threading.Event()
-                            in_flight[job["idx"]] = {
-                                "job": job,
-                                "node": my_node,
-                                "started": time.monotonic(),
-                                "hedged": False,
-                                "cancels": [my_cancel],
-                            }
-                            break
-
-                        # 2. Exit cleanly if no work remains (or only unassignable jobs and no other workers)
-                        if not pending and not in_flight:
-                            active_threads[0] -= 1
-                            cond.notify_all()
-                            return
-                        if pending and not in_flight and active_threads[0] <= 1:
-                            active_threads[0] -= 1
-                            cond.notify_all()
-                            return
-
-                        # 3. Speculative straggler rescue (hedging) by proven fast workers
-                        if not pending and completed_by_node.get(my_node, 0) > 0 and in_flight:
-                            now = time.monotonic()
-                            sorted_walls = sorted(completed_walls)
-                            median_wall = sorted_walls[len(sorted_walls) // 2] if sorted_walls else 5.0
-                            hedge_after = max(hedge_min, min(hedge_max, median_wall * 4.0))
-                            oldest_idx = None
-                            oldest_elapsed = 0.0
-                            for c_idx, info in in_flight.items():
-                                if (
-                                    not info["hedged"]
-                                    and info["node"] != my_node
-                                    and c_idx not in results_by_idx
-                                    and my_node not in info["job"]["avoid_nodes"]
-                                ):
-                                    elapsed = now - info["started"]
-                                    if elapsed >= hedge_after and elapsed > oldest_elapsed:
-                                        oldest_elapsed = elapsed
-                                        oldest_idx = c_idx
-                            if oldest_idx is not None:
-                                info = in_flight[oldest_idx]
-                                info["hedged"] = True
-                                my_cancel = threading.Event()
-                                info["cancels"].append(my_cancel)
-                                job = info["job"]
-                                rescued_from = info["node"]
-                                break
-
-                        # 4. Stay alive while other workers have in-flight chunks (for failover/hedging)
-                        cond.wait(timeout=1.0)
-
-                ch = job["chunk"]
-                try:
-                    res = _run_one(
-                        rev, ch["label"], sys_prompt, ch["text"], ch["label"], job["idx"], cancel_event=my_cancel
-                    )
-                    first_to_finish = False
-                    done_n = 0
+            decremented = False
+            try:
+                while True:
+                    job = None
+                    rescued_from = None
+                    my_cancel = None
                     with cond:
-                        if job["idx"] not in results_by_idx:
-                            first_to_finish = True
-                            results_by_idx[job["idx"]] = res
-                            infl = in_flight.pop(job["idx"], None)
-                            if infl:
-                                # Immediately cancel any superseded/hedged worker still running this chunk
-                                for ev in infl.get("cancels", ()):
-                                    if ev is not my_cancel:
-                                        ev.set()
-                            completed_walls.append(res["wall"])
-                            completed_by_node[my_node] = completed_by_node.get(my_node, 0) + 1
-                            done_n = len(results_by_idx)
-                            if done_n >= total_chunks:
+                        while True:
+                            if stop_flag[0] or len(results_by_idx) >= total_chunks:
                                 stop_flag[0] = True
                                 _cancel_all_in_flight()
-                            cond.notify_all()
-                    if first_to_finish:
-                        tag = f" [rescued from {rescued_from}]" if rescued_from else ""
-                        print(
-                            f"  [{done_n}/{total_chunks}] [OK] {res['node']:10s} ({res['target']}) | {ch['label']}{tag} | "
-                            f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
-                            flush=True,
+                                return
+
+                            # 1. Pick next pending chunk not avoiding this node (drop stale already-done jobs)
+                            pick_pos = None
+                            pos = 0
+                            while pos < len(pending):
+                                cand = pending[pos]
+                                if cand["idx"] in results_by_idx:
+                                    pending.pop(pos)
+                                    continue
+                                if my_node not in cand["avoid_nodes"]:
+                                    pick_pos = pos
+                                    break
+                                pos += 1
+                            if pick_pos is not None:
+                                job = pending.pop(pick_pos)
+                                my_cancel = threading.Event()
+                                in_flight[job["idx"]] = {
+                                    "job": job,
+                                    "node": my_node,
+                                    "started": time.monotonic(),
+                                    "hedged": False,
+                                    "active_nodes": {my_node},
+                                    "cancels": {my_node: my_cancel},
+                                }
+                                break
+
+                            # 2. Exit cleanly if no work remains (or only unassignable jobs and no other workers)
+                            if not pending and not in_flight:
+                                return
+                            if pending and not in_flight and active_threads[0] <= 1:
+                                return
+
+                            # 3. Speculative straggler rescue (hedging) by proven fast workers
+                            if not pending and completed_by_node.get(my_node, 0) > 0 and in_flight:
+                                now = time.monotonic()
+                                sorted_walls = sorted(completed_walls)
+                                median_wall = sorted_walls[len(sorted_walls) // 2] if sorted_walls else 5.0
+                                hedge_after = max(hedge_min, min(hedge_max, median_wall * 4.0))
+                                oldest_idx = None
+                                oldest_elapsed = 0.0
+                                for c_idx, info in in_flight.items():
+                                    if (
+                                        not info["hedged"]
+                                        and my_node not in info["active_nodes"]
+                                        and c_idx not in results_by_idx
+                                        and my_node not in info["job"]["avoid_nodes"]
+                                    ):
+                                        elapsed = now - info["started"]
+                                        if elapsed >= hedge_after and elapsed > oldest_elapsed:
+                                            oldest_elapsed = elapsed
+                                            oldest_idx = c_idx
+                                if oldest_idx is not None:
+                                    info = in_flight[oldest_idx]
+                                    info["hedged"] = True
+                                    my_cancel = threading.Event()
+                                    info["active_nodes"].add(my_node)
+                                    info["cancels"][my_node] = my_cancel
+                                    job = info["job"]
+                                    rescued_from = info["node"]
+                                    break
+
+                            # 4. Stay alive while other workers have in-flight chunks (for failover/hedging)
+                            cond.wait(timeout=1.0)
+
+                    ch = job["chunk"]
+                    try:
+                        res = _run_one(
+                            rev, ch["label"], sys_prompt, ch["text"], ch["label"], job["idx"], cancel_event=my_cancel
                         )
-                except Exception as exc:
-                    requeued = False
-                    stale = False
-                    retire_worker = False
-                    with cond:
-                        if (
-                            isinstance(exc, RequestCancelled)
-                            or (my_cancel is not None and my_cancel.is_set())
-                            or job["idx"] in results_by_idx
-                            or stop_flag[0]
-                        ):
-                            stale = True
-                        else:
-                            if not rescued_from:
-                                in_flight.pop(job["idx"], None)
-                            elif job["idx"] in in_flight:
-                                in_flight[job["idx"]]["hedged"] = False
-                            job["avoid_nodes"].add(my_node)
-                            if not rescued_from and len(job["avoid_nodes"]) < len(reviewers) and active_threads[0] > 1:
-                                job["attempts"] += 1
-                                pending.append(job)
-                                requeued = True
-                            # Retire a failing/timed-out worker if other healthy workers remain
-                            if active_threads[0] > 1:
-                                active_threads[0] -= 1
-                                retire_worker = True
-                            cond.notify_all()
-                    if not stale:
-                        suffix = " -> re-queued to another node" if requeued else ""
-                        retire_tag = " [worker retired]" if retire_worker else ""
-                        print(
-                            f"  [ERR] {my_node:10s} ({rev['target']}) | {ch['label']}: {exc}{suffix}{retire_tag}",
-                            flush=True,
-                        )
-                    if retire_worker:
-                        return
+                        first_to_finish = False
+                        done_n = 0
+                        with cond:
+                            if job["idx"] not in results_by_idx:
+                                first_to_finish = True
+                                results_by_idx[job["idx"]] = res
+                                infl = in_flight.pop(job["idx"], None)
+                                if infl:
+                                    # Immediately cancel any superseded/hedged worker still running this chunk
+                                    for ev in infl.get("cancels", {}).values():
+                                        if ev is not my_cancel:
+                                            ev.set()
+                                completed_walls.append(res["wall"])
+                                completed_by_node[my_node] = completed_by_node.get(my_node, 0) + 1
+                                done_n = len(results_by_idx)
+                                if done_n >= total_chunks:
+                                    stop_flag[0] = True
+                                    _cancel_all_in_flight()
+                                cond.notify_all()
+                        if first_to_finish:
+                            tag = f" [rescued from {rescued_from}]" if rescued_from else ""
+                            print(
+                                f"  [{done_n}/{total_chunks}] [OK] {res['node']:10s} ({res['target']}) | {ch['label']}{tag} | "
+                                f"{res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        requeued = False
+                        stale = False
+                        retire_worker = False
+                        with cond:
+                            if (
+                                isinstance(exc, RequestCancelled)
+                                or (my_cancel is not None and my_cancel.is_set())
+                                or job["idx"] in results_by_idx
+                                or stop_flag[0]
+                            ):
+                                stale = True
+                                infl = in_flight.get(job["idx"])
+                                if infl:
+                                    infl["active_nodes"].discard(my_node)
+                                    infl["cancels"].pop(my_node, None)
+                                    if not infl["active_nodes"]:
+                                        in_flight.pop(job["idx"], None)
+                            else:
+                                job["avoid_nodes"].add(my_node)
+                                infl = in_flight.get(job["idx"])
+                                still_active_elsewhere = False
+                                if infl:
+                                    infl["active_nodes"].discard(my_node)
+                                    infl["cancels"].pop(my_node, None)
+                                    if infl["active_nodes"]:
+                                        # Another worker (original or hedge) is still running this chunk; keep it in-flight
+                                        infl["node"] = next(iter(infl["active_nodes"]))
+                                        infl["hedged"] = len(infl["active_nodes"]) > 1
+                                        still_active_elsewhere = True
+                                    else:
+                                        in_flight.pop(job["idx"], None)
+                                if (
+                                    not still_active_elsewhere
+                                    and len(job["avoid_nodes"]) < len(reviewers)
+                                    and active_threads[0] > 1
+                                ):
+                                    job["attempts"] += 1
+                                    pending.append(job)
+                                    requeued = True
+                                # Retire a failing/timed-out worker if other healthy workers remain
+                                if active_threads[0] > 1:
+                                    active_threads[0] -= 1
+                                    decremented = True
+                                    retire_worker = True
+                                cond.notify_all()
+                        if not stale:
+                            suffix = " -> re-queued to another node" if requeued else ""
+                            retire_tag = " [worker retired]" if retire_worker else ""
+                            print(
+                                f"  [ERR] {my_node:10s} ({rev['target']}) | {ch['label']}: {exc}{suffix}{retire_tag}",
+                                flush=True,
+                            )
+                        if retire_worker:
+                            return
+            finally:
+                with cond:
+                    if not decremented:
+                        active_threads[0] = max(0, active_threads[0] - 1)
+                    cond.notify_all()
 
         threads = [
             threading.Thread(target=_worker, args=(rev,), daemon=True)
@@ -1473,14 +1633,19 @@ def cmd_review(args):
         sys.exit(1)
 
     final_report = ""
+    raw_parts = []
+    for res in results:
+        cleaned_content = _filter_review_noise(res["content"], items)
+        res["cleaned_content"] = cleaned_content
+        raw_parts.append(f"## {res['node']} ({res['model']}) — {res['lens']}\n\n{cleaned_content}")
+    raw_report = "\n\n".join(raw_parts)
+
     if len(results) == 1 or args.no_synth or args.raw:
-        parts = []
         for res in results:
             header = f"\n================ {res['node'].upper()} : {res['lens']} ({res['model']}) ================"
             print(header)
-            print(res["content"])
-            parts.append(f"## {res['node']} ({res['model']}) — {res['lens']}\n\n{res['content']}")
-        final_report = "\n\n".join(parts)
+            print(res["cleaned_content"])
+        final_report = raw_report
 
     if len(results) >= 2 and not args.no_synth:
         synth_override = getattr(args, "synth_role", None)
@@ -1508,9 +1673,9 @@ def cmd_review(args):
             findings_blocks.append("### Verified Static Analysis Pre-Check\n" + "\n".join(static_all))
         findings_blocks.extend(
             (
-                f"### Chunk {r['chunk_idx'] + 1} ({r['chunk_label']}) — via {r['node']} ({r['model']})\n{r['content']}"
+                f"### Chunk {r['chunk_idx'] + 1} ({r['chunk_label']}) — via {r['node']} ({r['model']})\n{r['cleaned_content']}"
                 if chunked_mode
-                else f"### Review from {r['node']} ({r['model']}) — Focus: {r['lens']}\n{r['content']}"
+                else f"### Review from {r['node']} ({r['model']}) — Focus: {r['lens']}\n{r['cleaned_content']}"
             )
             for r in results
         )
@@ -1521,15 +1686,25 @@ def cmd_review(args):
             f"\n================ {synth_title} (via {synth_rev['node']} / {synth_rev['target']}) ================",
             flush=True,
         )
-        final_report = _synthesize_findings(
-            cfg,
-            synth_rev,
-            findings_blocks,
-            omitted_rule,
-            ground_truth=ground_truth,
-            stream_final=True,
-        )
-        final_report = _filter_review_noise(final_report, items)
+        try:
+            synth_raw = _synthesize_findings(
+                cfg,
+                synth_rev,
+                findings_blocks,
+                omitted_rule,
+                ground_truth=ground_truth,
+                stream_final=False,
+            )
+            final_report = _filter_review_noise(synth_raw, items)
+            print(final_report)
+        except Exception as exc:
+            print(f"[warn] Synthesis failed ({exc}); falling back to raw chunk findings.")
+            if not args.raw:
+                for res in results:
+                    header = f"\n================ {res['node'].upper()} : {res['lens']} ({res['model']}) ================"
+                    print(header)
+                    print(res["cleaned_content"])
+            final_report = raw_report
 
     if final_report:
         ensure_dirs()
@@ -1537,6 +1712,9 @@ def cmd_review(args):
             f"# Review base: {os.getcwd()}",
             f"# Review targets: {', '.join(labels)}",
         ]
+        diff_files = _extract_diff_files(items)
+        if diff_files:
+            header_lines.append(f"# Review files: {', '.join(diff_files)}")
         if skipped_labels:
             header_lines.append(f"# Review skipped: {', '.join(skipped_labels)}")
         header_meta = "\n".join(header_lines) + "\n\n"

@@ -1,11 +1,7 @@
 """Core configuration, HTTP, port, and PID utilities for llm-stack."""
 
-import argparse
-import ast
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import difflib
-import glob
 import http.client
+import io
 import json
 import os
 import re
@@ -13,9 +9,7 @@ import select
 import shutil
 import signal
 import socket
-import subprocess
-import sys
-import threading
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -54,11 +48,105 @@ def load_config():
 
 
 def save_config(cfg):
-    tmp_path = CONFIG_PATH + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp_path, CONFIG_PATH)
+    cfg_dir = os.path.dirname(os.path.abspath(CONFIG_PATH)) or "."
+    os.makedirs(cfg_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=cfg_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONFIG_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def split_model_tag(name):
+    """Split an Ollama/OCI model reference into (repo, tag_or_None), preserving registry host ports."""
+    if not name:
+        return "", None
+    last_slash = name.rfind("/")
+    colon_idx = name.find(":", last_slash + 1)
+    if colon_idx == -1:
+        return name, None
+    return name[:colon_idx], name[colon_idx + 1 :]
+
+
+def normalize_model_name(name):
+    """Normalize an Ollama model name so bare references match ':latest' reported by /api/tags and /api/ps."""
+    if not name:
+        return ""
+    repo, tag = split_model_tag(name.strip())
+    return f"{repo}:{tag}" if tag else f"{repo}:latest"
+
+
+def _strip_baked_ctx_from_tag(tag):
+    """Remove an existing baked context suffix (e.g. '-16k', '-12000', or bare '16k') from a tag."""
+    low = (tag or "").strip()
+    if not low:
+        return "latest"
+    if re.fullmatch(r"(?:\d+k|\d{4,})", low, re.IGNORECASE):
+        return "latest"
+    cleaned = re.sub(r"-(?:\d+k|\d{4,})$", "", low, flags=re.IGNORECASE)
+    return cleaned or "latest"
+
+
+def base_model_key(name):
+    """Normalize baked context suffixes (e.g. 'qwen2.5-coder:7b-16k' -> 'qwen2.5-coder:7b')."""
+    repo, tag = split_model_tag(name)
+    if tag is None:
+        return f"{repo.lower()}:latest"
+    tag_clean = _strip_baked_ctx_from_tag(tag.lower())
+    return f"{repo.lower()}:{tag_clean}"
+
+
+def baked_ctx_model_name(base_model, ctx):
+    """Generate a clean Ollama model tag encoding the baked context length (e.g. qwen2.5-coder:14b-16k)."""
+    suffix = f"{ctx // 1024}k" if ctx % 1024 == 0 else str(ctx)
+    repo, tag = split_model_tag(base_model)
+    if tag is None:
+        return f"{repo}:{suffix}"
+    clean_tag = _strip_baked_ctx_from_tag(tag)
+    if clean_tag.lower() == "latest":
+        return f"{repo}:{suffix}"
+    return f"{repo}:{clean_tag}-{suffix}"
+
+
+def build_ssh_tunnel_cmd(binfo):
+    """Build an autossh/ssh port-forward command and environment for an SSH backend."""
+    ssh_host = (binfo.get("ssh_host") or "").strip()
+    local_port = binfo.get("local_port")
+    if not ssh_host or not local_port:
+        raise ValueError("Missing ssh_host or local_port")
+    if ssh_host.startswith("-"):
+        raise ValueError(f"Invalid ssh_host '{ssh_host}': must not start with '-'")
+    remote_port = int(binfo.get("remote_port", 11434))
+    ssh_port = binfo.get("ssh_port")
+
+    autossh_bin = shutil.which("autossh")
+    env = os.environ.copy()
+    if autossh_bin:
+        env["AUTOSSH_GATETIME"] = "0"
+        cmd = [autossh_bin, "-M", "0", "-NT"]
+        tool_lbl = "autossh"
+    else:
+        cmd = ["ssh", "-NT"]
+        tool_lbl = "SSH"
+    cmd += [
+        "-o", "BatchMode=yes",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+    ]
+    if ssh_port:
+        cmd += ["-p", str(int(ssh_port))]
+    cmd += ["-L", f"127.0.0.1:{int(local_port)}:127.0.0.1:{remote_port}", "--", ssh_host]
+    return cmd, env, tool_lbl
 
 
 def router_url(cfg):
@@ -153,14 +241,22 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
         while True:
             if cancel_event.is_set():
                 raise RequestCancelled("Request cancelled while reading response")
-            chunk = resp.read(65536)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("timed out while reading HTTP response")
+            if conn.sock is not None:
+                conn.sock.settimeout(min(0.25, remaining))
+            try:
+                chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+            except socket.timeout:
+                continue
             if not chunk:
                 break
             chunks.append(chunk)
         raw = b"".join(chunks)
         if resp.status >= 400:
             raise urllib.error.HTTPError(
-                url, resp.status, resp.reason, resp.headers, None
+                url, resp.status, resp.reason, resp.headers, io.BytesIO(raw)
             )
         backend = resp.getheader("X-LLM-Backend", "?")
         model = resp.getheader("X-LLM-Model", "?")
@@ -173,12 +269,27 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
             pass
 
 
+def _is_zombie_pid(pid):
+    """On Linux, return True if /proc/<pid>/stat indicates a zombie ('Z') process."""
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            stat = f.read()
+        rparen = stat.rfind(")")
+        if rparen != -1:
+            rest = stat[rparen + 1 :].lstrip()
+            if rest and rest[0] == "Z":
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    return not _is_zombie_pid(pid)
 
 
 def _pid_matches_expected(pid, expected_substr):
@@ -191,10 +302,15 @@ def _pid_matches_expected(pid, expected_substr):
             raw = f.read()
         parts = [p.decode("utf-8", errors="replace").lower() for p in raw.split(b"\x00") if p]
         if not parts:
-            return True
+            # Empty cmdline corresponds to kernel threads or zombie processes
+            return False
         target = expected_substr.lower()
-        # Check executable (argv[0]) and script path (argv[1], e.g. python3 router.py), not arbitrary later args
-        head = parts[:2] if len(parts) > 1 and not parts[1].startswith("-") else parts[:1]
+        # Check argv[0] and the first non-flag argument (e.g. `python3 -u router.py`)
+        head = [parts[0]]
+        for tok in parts[1:]:
+            if not tok.startswith("-"):
+                head.append(tok)
+                break
         return any(target in tok for tok in head)
     except OSError:
         # Non-Linux or unreadable /proc entry: do not block stopping

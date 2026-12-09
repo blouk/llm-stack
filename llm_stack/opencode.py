@@ -1,10 +1,12 @@
 """OpenCode provider, subagents, safe permissions, and global skill integration."""
 
+import copy
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from .core import http_is_up, is_enabled, load_config, router_url
 from .nodes import _resolve_target_meta
@@ -257,17 +259,22 @@ def cmd_opencode_init(args):
         print("Error: no enabled roles or pools found in llm-stack config.")
         sys.exit(1)
 
-    primary_model = args.model or _pick_first_available(
+    def _strip_provider(val):
+        if isinstance(val, str) and val.startswith("llm-stack/"):
+            return val[len("llm-stack/"):]
+        return val
+
+    primary_model = _strip_provider(args.model) or _pick_first_available(
         ("auto", "auto-agent", "chat-general", "auto-code", "code-fast"), models
     )
-    small_model = args.small_model or _pick_first_available(
-        ("auto-fast", "lou-fast", "auto-explore", "auto-agent", "chat-general"), models
+    small_model = _strip_provider(args.small_model) or _pick_first_available(
+        ("auto-fast", "auto-explore", "auto-agent", "chat-general"), models
     )
-    plan_model = args.plan_model or _pick_first_available(
-        ("auto-architect", "architect-14b", "nwi-glm", primary_model), models
+    plan_model = _strip_provider(args.plan_model) or _pick_first_available(
+        ("auto-architect", "architect-14b", primary_model), models
     )
     coder_model = _pick_first_available(
-        ("auto-code", "code-fast", "lou-coder", "lou-7b", primary_model), models
+        ("auto-code", "code-fast", primary_model), models
     )
     explore_model = _pick_first_available(
         ("auto-explore", "auto-code", "auto-fast", primary_model), models
@@ -298,7 +305,7 @@ def cmd_opencode_init(args):
             print("Fix JSON syntax (or remove JSONC comments) before syncing.")
             sys.exit(1)
 
-    oc_cfg = dict(existing)
+    oc_cfg = copy.deepcopy(existing)
     oc_cfg.setdefault("$schema", "https://opencode.ai/config.json")
 
     providers = dict(oc_cfg.get("provider", {})) if isinstance(oc_cfg.get("provider"), dict) else {}
@@ -360,17 +367,21 @@ def cmd_opencode_init(args):
         oc_cfg["agent"] = agents_cfg
         mode_desc = "local"
 
-    permissions_updated = False
+    permissions_status = "preserved"
     if not getattr(args, "no_permissions", False):
         has_existing_perms = "permission" in oc_cfg or "permissions" in oc_cfg
         if getattr(args, "reset_permissions", False) or not has_existing_perms:
             oc_cfg.pop("permissions", None)
             oc_cfg["permission"] = _default_opencode_permissions()
-            permissions_updated = True
+            permissions_status = "installed"
         elif isinstance(oc_cfg.get("permission"), dict):
             bash_p = oc_cfg["permission"].get("bash")
-            if isinstance(bash_p, dict) and "llm-stack stats*" not in bash_p:
+            # Only migrate llm-stack-managed permission blocks; leave custom user rules untouched
+            if isinstance(bash_p, dict) and "llm-stack review*" in bash_p and "llm-stack stats*" not in bash_p:
                 bash_p["llm-stack stats*"] = "allow"
+                permissions_status = "migrated"
+    else:
+        permissions_status = "skipped"
 
     agent_files = _render_opencode_agents(plan_model, coder_model, primary_review=review_model)
     command_files = _render_opencode_commands()
@@ -391,15 +402,27 @@ def cmd_opencode_init(args):
 
     os.makedirs(oc_dir, exist_ok=True)
     if os.path.exists(oc_cfg_path):
+        orig_backup = oc_cfg_path + ".orig.bak"
+        if not os.path.exists(orig_backup):
+            shutil.copyfile(oc_cfg_path, orig_backup)
         backup_path = oc_cfg_path + ".bak"
         shutil.copyfile(oc_cfg_path, backup_path)
         print(f"[opencode] Backed up existing config to {backup_path}")
 
-    tmp_path = oc_cfg_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(oc_cfg, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp_path, oc_cfg_path)
+    fd, tmp_path = tempfile.mkstemp(prefix=".opencode.", suffix=".tmp", dir=oc_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(oc_cfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, oc_cfg_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     print(f"[opencode] Updated {oc_cfg_path}")
     print(f"  Provider baseURL : {router_url(cfg)}/v1 ({len(models)} models/pools)")
     if mode_desc == "local":
@@ -419,9 +442,11 @@ def cmd_opencode_init(args):
     else:
         print(f"  Model mode       : {mode_desc}")
 
-    if permissions_updated:
+    if permissions_status == "installed":
         print("  Permissions      : safe defaults installed (edit=ask, bash=ask, git push=deny)")
-    elif getattr(args, "no_permissions", False):
+    elif permissions_status == "migrated":
+        print("  Permissions      : preserved existing rules (added 'llm-stack stats*: allow')")
+    elif permissions_status == "skipped":
         print("  Permissions      : skipped (--no-permissions)")
     else:
         print("  Permissions      : preserved existing rules (use --reset-permissions to overwrite)")

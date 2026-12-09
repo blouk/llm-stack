@@ -1,16 +1,16 @@
 """Lifecycle, node/role/pool management, model ctx sync, stats, and logs."""
 
+from collections import deque
 import glob
 import json
 import os
 import re
-import shutil
+import shlex
+import signal
 import subprocess
 import sys
-import time
 import urllib.parse
 
-from . import core
 from .core import (
     CONFIG_PATH,
     LOG_DIR,
@@ -19,6 +19,8 @@ from .core import (
     RUN_DIR,
     STACK_DIR,
     VALID_POOL_STRATEGIES,
+    baked_ctx_model_name,
+    build_ssh_tunnel_cmd,
     ensure_dirs,
     find_free_local_port,
     http_get_json,
@@ -31,6 +33,36 @@ from .core import (
     stop_pidfile,
     wait_http,
 )
+
+
+def _stop_matching_procs(label, argv_predicate):
+    """Safely locate and SIGTERM matching processes via /proc/<pid>/cmdline without broad pkill -f."""
+    if not os.path.isdir("/proc"):
+        return False
+    my_pid = os.getpid()
+    stopped = False
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+        if not parts:
+            continue
+        if argv_predicate(parts):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped = True
+                print(f"[{label}] Stopped fallback process (PID {pid})")
+            except OSError:
+                pass
+    return stopped
 
 def start_backend(name, binfo):
     ensure_dirs()
@@ -48,16 +80,15 @@ def start_backend(name, binfo):
             return True
         print(f"[{name}] Starting local Ollama on 127.0.0.1:{port}...")
         env = os.environ.copy()
-        env.update(
-            {
-                "OLLAMA_HOST": f"127.0.0.1:{port}",
-                "OLLAMA_CONTEXT_LENGTH": "16384",
-                "OLLAMA_FLASH_ATTENTION": "1",
-                "OLLAMA_KV_CACHE_TYPE": "q8_0",
-                "OLLAMA_KEEP_ALIVE": "30m",
-                "OLLAMA_MAX_LOADED_MODELS": "1",
-            }
-        )
+        env["OLLAMA_HOST"] = f"127.0.0.1:{port}"
+        for k, v in (
+            ("OLLAMA_CONTEXT_LENGTH", "16384"),
+            ("OLLAMA_FLASH_ATTENTION", "1"),
+            ("OLLAMA_KV_CACHE_TYPE", "q8_0"),
+            ("OLLAMA_KEEP_ALIVE", "30m"),
+            ("OLLAMA_MAX_LOADED_MODELS", "1"),
+        ):
+            env.setdefault(k, v)
         log_path = os.path.join(LOG_DIR, f"ollama-{name}.log")
         with open(log_path, "ab") as lf:
             proc = subprocess.Popen(
@@ -84,26 +115,12 @@ def start_backend(name, binfo):
         ssh_host = binfo["ssh_host"]
         local_port = int(binfo["local_port"])
         remote_port = int(binfo.get("remote_port", 11434))
-        ssh_port = binfo.get("ssh_port")
+        try:
+            cmd, env, tool_lbl = build_ssh_tunnel_cmd(binfo)
+        except ValueError as exc:
+            print(f"[{name}] ERROR: {exc}")
+            return False
 
-        autossh_bin = shutil.which("autossh")
-        env = os.environ.copy()
-        if autossh_bin:
-            env["AUTOSSH_GATETIME"] = "0"
-            cmd = [autossh_bin, "-M", "0", "-NT"]
-        else:
-            cmd = ["ssh", "-NT"]
-        cmd += [
-            "-o", "BatchMode=yes",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=2",
-        ]
-        if ssh_port:
-            cmd += ["-p", str(ssh_port)]
-        cmd += ["-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}", ssh_host]
-
-        tool_lbl = "autossh" if autossh_bin else "SSH"
         print(f"[{name}] Opening {tool_lbl} tunnel (127.0.0.1:{local_port} -> {ssh_host}:{remote_port})...")
         log_path = os.path.join(LOG_DIR, f"tunnel-{name}.log")
         with open(log_path, "ab") as lf:
@@ -138,8 +155,11 @@ def stop_backend(name, binfo):
     elif btype == "ssh":
         stopped = stop_pidfile(name, f"tunnel-{name}.pid")
         if not stopped and binfo.get("local_port"):
-            pattern = f"127.0.0.1:{binfo['local_port']}:127.0.0.1:{binfo.get('remote_port', 11434)}"
-            subprocess.run(["pkill", "-f", pattern], stderr=subprocess.DEVNULL)
+            forward_spec = f"127.0.0.1:{int(binfo['local_port'])}:127.0.0.1:{int(binfo.get('remote_port', 11434))}"
+            _stop_matching_procs(
+                name,
+                lambda argv: os.path.basename(argv[0]) in ("ssh", "autossh") and forward_spec in argv,
+            )
 
 
 def start_router(cfg):
@@ -195,10 +215,18 @@ def cmd_start():
 def cmd_stop():
     cfg = load_config()
     if not stop_pidfile("router", "router.pid"):
-        subprocess.run(
-            ["pkill", "-f", os.path.join(STACK_DIR, "router.py")],
-            stderr=subprocess.DEVNULL,
-        )
+        router_script = os.path.abspath(os.path.join(STACK_DIR, "router.py"))
+
+        def _is_router_proc(argv):
+            exe = os.path.basename(argv[0]).lower()
+            if not exe.startswith("python"):
+                return False
+            for tok in argv[1:]:
+                if not tok.startswith("-"):
+                    return os.path.abspath(tok) == router_script
+            return False
+
+        _stop_matching_procs("router", _is_router_proc)
     for name, binfo in cfg.get("backends", {}).items():
         stop_backend(name, binfo)
     for path in glob.glob(os.path.join(RUN_DIR, "tunnel-*.pid")):
@@ -314,6 +342,9 @@ def cmd_node_add(args):
         sys.exit(1)
 
     if args.ssh:
+        if args.ssh.strip().startswith("-"):
+            print(f"Error: invalid SSH host '{args.ssh}' (must not start with '-').")
+            sys.exit(1)
         local_port = args.local_port or find_free_local_port(cfg)
         entry = {
             "type": "ssh",
@@ -382,6 +413,8 @@ def cmd_node_remove(args):
                 del roles[rname]
                 removed_roles.append(rname)
 
+    pruned_pools = _prune_pool_targets(cfg, removed_roles=removed_roles, removed_backend=name)
+
     if cfg.get("default_backend") == name and backends:
         cfg["default_backend"] = next(iter(backends.keys()))
 
@@ -389,6 +422,9 @@ def cmd_node_remove(args):
     print(f"Node '{name}' removed from {CONFIG_PATH}.")
     if removed_roles:
         print(f"Removed associated roles: {', '.join(removed_roles)}")
+    for pname, removed_t, remaining in pruned_pools:
+        empty_note = " (pool now has 0 targets!)" if remaining == 0 else ""
+        print(f"Pruned pool '{pname}': removed {', '.join(removed_t)}{empty_note}")
 
 
 def cmd_node_toggle(name, enable):
@@ -426,12 +462,35 @@ def cmd_role_list():
         print(f"{rname:16s} {bname:12s} {state:10s} {ctx:7s} {rinfo['model']}")
 
 
+def _prune_pool_targets(cfg, removed_roles=(), removed_backend=None):
+    """Remove dangling role or <backend>/<model> targets from pools. Returns list of (pool, removed, remaining)."""
+    removed_set = set(removed_roles)
+    prefix = f"{removed_backend}/" if removed_backend else None
+    changes = []
+    for pname, pinfo in (cfg.get("pools") or {}).items():
+        targets = pinfo.get("targets") or []
+        kept = []
+        removed = []
+        for t in targets:
+            if t in removed_set or (prefix and t.startswith(prefix)):
+                removed.append(t)
+            else:
+                kept.append(t)
+        if removed:
+            pinfo["targets"] = kept
+            changes.append((pname, removed, len(kept)))
+    return changes
+
+
 def cmd_role_add(args):
     cfg = load_config()
     rname = args.role.lower()
     bname = args.node.lower()
     if not NAME_RE.match(rname):
         print(f"Error: invalid role name '{rname}'.")
+        sys.exit(1)
+    if rname in cfg.get("pools", {}):
+        print(f"Error: '{rname}' already exists as a pool. Choose a distinct role name.")
         sys.exit(1)
     if bname not in cfg.get("backends", {}):
         print(f"Error: unknown node '{bname}'. Configured nodes: {', '.join(cfg.get('backends', {}).keys())}")
@@ -458,8 +517,12 @@ def cmd_role_remove(args):
         print(f"Error: role '{rname}' not found.")
         sys.exit(1)
     del roles[rname]
+    pruned_pools = _prune_pool_targets(cfg, removed_roles=(rname,))
     save_config(cfg)
     print(f"Role '{rname}' removed.")
+    for pname, removed_t, remaining in pruned_pools:
+        empty_note = " (pool now has 0 targets!)" if remaining == 0 else ""
+        print(f"Pruned pool '{pname}': removed {', '.join(removed_t)}{empty_note}")
 
 
 # --- POOL MANAGEMENT ---
@@ -499,7 +562,7 @@ def cmd_pool_list():
     cfg = load_config()
     pools = cfg.get("pools", {})
     if not pools:
-        print("No pools configured. Add one with: llm-stack pool add auto-code code-fast lou-7b")
+        print("No pools configured. Add one with: llm-stack pool add auto-code code-fast gpu2-coder")
         return
     print(f"{'POOL':16s} {'STRATEGY':12s} {'ACTIVE':8s} {'TARGETS'}")
     print("-" * 85)
@@ -572,14 +635,7 @@ def _parse_baked_num_ctx(show_resp):
 
 def _baked_ctx_model_name(base_model, ctx):
     """Generate a clean Ollama model tag encoding the baked context length (e.g. qwen2.5-coder:14b-16k)."""
-    suffix = f"{ctx // 1024}k" if ctx % 1024 == 0 else str(ctx)
-    if ":" in base_model:
-        repo, tag = base_model.split(":", 1)
-        tag = re.sub(r"-\d+k$", "", tag)
-        if tag == "latest":
-            return f"{repo}:{suffix}"
-        return f"{repo}:{tag}-{suffix}"
-    return f"{base_model}:{suffix}"
+    return baked_ctx_model_name(base_model, ctx)
 
 
 def cmd_model_list():
@@ -680,7 +736,8 @@ def _probe_ollama_env(binfo):
     """Best-effort inspection of Ollama engine env flags on local or SSH nodes."""
     btype = binfo.get("type", "http")
     probe_sh = (
-        'pid=$(pgrep -x ollama 2>/dev/null | head -n1); '
+        'pid=$(pgrep -f "ollama serve" 2>/dev/null | head -n1); '
+        '[ -z "$pid" ] && pid=$(pgrep -x ollama 2>/dev/null | head -n1); '
         'if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then '
         '  tr "\\0" "\\n" < "/proc/$pid/environ" | grep -E "^OLLAMA_"; '
         'elif command -v systemctl >/dev/null 2>&1; then '
@@ -690,10 +747,13 @@ def _probe_ollama_env(binfo):
     if btype == "local":
         cmd = ["sh", "-c", probe_sh]
     elif btype == "ssh" and binfo.get("ssh_host"):
+        ssh_host = binfo["ssh_host"]
+        if ssh_host.startswith("-"):
+            return None
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
         if binfo.get("ssh_port"):
             cmd += ["-p", str(binfo["ssh_port"])]
-        cmd += [binfo["ssh_host"], probe_sh]
+        cmd += ["--", ssh_host, probe_sh]
     else:
         return None
     try:
@@ -704,7 +764,12 @@ def _probe_ollama_env(binfo):
         for line in proc.stdout.splitlines():
             line = line.strip()
             if line.startswith("Environment="):
-                for tok in line[len("Environment="):].split():
+                raw_env = line[len("Environment="):]
+                try:
+                    tokens = shlex.split(raw_env)
+                except ValueError:
+                    tokens = raw_env.split()
+                for tok in tokens:
                     if "=" in tok:
                         k, v = tok.split("=", 1)
                         if k.startswith("OLLAMA_"):
@@ -767,6 +832,8 @@ def cmd_doctor(fix=False):
             print(f"         Missing optimizations: {', '.join(issues)}")
             if binfo.get("type") == "ssh":
                 needs_systemd_tip.append((bname, binfo))
+            elif binfo.get("type") == "local":
+                print("         Tip: restart local Ollama via 'llm-stack restart' (or add a systemd drop-in if managed by systemd).")
 
     if needs_systemd_tip:
         dropin_script = (
@@ -782,10 +849,13 @@ def cmd_doctor(fix=False):
             print("\n--- Applying Ollama systemd drop-ins via interactive SSH ---")
             for bname, binfo in needs_systemd_tip:
                 shost = binfo.get("ssh_host", bname)
+                if shost.startswith("-"):
+                    print(f"[{bname}] SKIPPED: invalid ssh_host '{shost}'.")
+                    continue
                 cmd = ["ssh", "-t"]
                 if binfo.get("ssh_port"):
                     cmd += ["-p", str(binfo["ssh_port"])]
-                cmd += [shost, dropin_script]
+                cmd += ["--", shost, dropin_script]
                 print(f"\n[{bname}] Configuring {shost} (you may be prompted for sudo password)...")
                 proc = subprocess.run(cmd)
                 if proc.returncode == 0:
@@ -892,8 +962,8 @@ def cmd_logs():
         print(f"=== {os.path.basename(fpath)} ===")
         try:
             with open(fpath, "r", encoding="utf-8", errors="replace") as lf:
-                lines = lf.readlines()
-            for line in lines[-20:]:
+                tail = deque(lf, maxlen=20)
+            for line in tail:
                 sys.stdout.write(line)
         except Exception as exc:
             print(f"(read error: {exc})")

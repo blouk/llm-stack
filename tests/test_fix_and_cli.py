@@ -1,5 +1,6 @@
 """Unit tests for core PID guard, fix SEARCH/REPLACE, model sync-ctx, and OpenCode config."""
 
+import json
 import os
 import tempfile
 import types
@@ -15,6 +16,14 @@ class TestCorePidGuard(unittest.TestCase):
         self.assertTrue(core._pid_matches_expected(os.getpid(), "python"))
         self.assertFalse(core._pid_matches_expected(os.getpid(), "ollama"))
         self.assertFalse(core._pid_matches_expected(os.getpid(), "ssh"))
+
+    def test_pid_matches_interpreter_flags_and_rejects_empty_cmdline(self):
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"python3\x00-u\x00/opt/llm-stack/router.py\x00")):
+            self.assertTrue(core._pid_matches_expected(99999, "router.py"))
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"")):
+            self.assertFalse(core._pid_matches_expected(99999, "router.py"))
+        with mock.patch("builtins.open", mock.mock_open(read_data="123 (ssh) Z 1 1 1\n")):
+            self.assertTrue(core._is_zombie_pid(123))
 
     def test_stop_pidfile_does_not_kill_unrelated_process(self):
         with tempfile.TemporaryDirectory() as td:
@@ -46,6 +55,58 @@ class TestFixWorkflow(unittest.TestCase):
         del_blocks = fix._parse_search_replace_blocks(del_reply)
         self.assertEqual(len(del_blocks), 1)
         self.assertEqual(del_blocks[0][1], "")
+        deleted, d_app, d_skip = fix._apply_search_replace_blocks(original, del_blocks)
+        self.assertEqual((d_app, d_skip), (1, 0))
+        self.assertEqual(deleted, "a = 1\nc = 3\n")
+
+    def test_search_replace_rejects_ambiguous_and_bad_relative_indent(self):
+        dup = "def f():\n    return None\n\ndef g():\n    return None\n"
+        updated, applied, skipped = fix._apply_search_replace_blocks(dup, [("    return None", "    return 1")])
+        self.assertEqual((applied, skipped), (0, 1))
+        self.assertEqual(updated, dup)
+
+        # Tier 3: uniform indent shift succeeds
+        nested = "def f():\n    if True:\n        x = 1\n        y = 2\n"
+        out, applied, skipped = fix._apply_search_replace_blocks(
+            nested, [("if True:\n    x = 1\n    y = 2", "if True:\n    x = 10\n    y = 2")]
+        )
+        self.assertEqual((applied, skipped), (1, 0))
+        self.assertIn("        x = 10\n", out)
+
+        # Tier 3: mismatched relative nesting is rejected instead of corrupting Python indentation
+        bad_nest = "def f():\n    if cond:\n        x = 1\n    y = 2\n"
+        out2, applied2, skipped2 = fix._apply_search_replace_blocks(
+            bad_nest, [("if cond:\n    x = 1\n    y = 2", "if cond:\n    x = 9\n    y = 2")]
+        )
+        self.assertEqual((applied2, skipped2), (0, 1))
+        self.assertEqual(out2, bad_nest)
+
+    def test_parse_review_report_handles_git_targets_and_no_stack_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            sample = os.path.join(td, "app.py")
+            with open(sample, "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            rep = os.path.join(td, "report.md")
+            with open(rep, "w", encoding="utf-8") as f:
+                f.write(
+                    f"# Review base: {td}\n"
+                    "# Review targets: git commit HEAD\n"
+                    "# Review files: app.py\n\n"
+                    "- **app.py** (Line 1): bug\n"
+                )
+            is_rep, base_dir, targets = fix._parse_review_report(rep)
+            self.assertTrue(is_rep)
+            self.assertEqual(base_dir, td)
+            self.assertEqual(targets, ["app.py"])
+
+            # Missing file must NOT fall back silently to STACK_DIR/cli.py
+            orig_cwd = os.getcwd()
+            os.chdir(td)
+            try:
+                with self.assertRaises(SystemExit):
+                    fix._resolve_fix_files(["cli.py"])
+            finally:
+                os.chdir(orig_cwd)
 
     def test_cmd_fix_skips_clean_single_file_review(self):
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as tf:
@@ -73,9 +134,70 @@ class TestModelsAndOpenCode(unittest.TestCase):
     def test_baked_ctx_model_name(self):
         self.assertEqual(nodes._baked_ctx_model_name("qwen2.5-coder:14b", 16384), "qwen2.5-coder:14b-16k")
         self.assertEqual(nodes._baked_ctx_model_name("glm-4.7-flash:latest", 16384), "glm-4.7-flash:16k")
+        self.assertEqual(nodes._baked_ctx_model_name("glm-4.7-flash:16k", 8192), "glm-4.7-flash:8k")
         self.assertEqual(nodes._baked_ctx_model_name("qwen3:8b-8k", 16384), "qwen3:8b-16k")
+        self.assertEqual(
+            nodes._baked_ctx_model_name("registry.local:5000/org/model:7b", 16384),
+            "registry.local:5000/org/model:7b-16k",
+        )
         self.assertEqual(nodes._parse_baked_num_ctx({"parameters": "num_ctx 16384\n"}), 16384)
         self.assertIsNone(nodes._parse_baked_num_ctx({"parameters": ""}))
+
+    def test_node_role_pool_crud_validation_and_pruning(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            initial = {
+                "router_host": "127.0.0.1",
+                "router_port": 11400,
+                "default_backend": "local",
+                "backends": {
+                    "local": {"type": "local", "enabled": True, "url": "http://127.0.0.1:11434"},
+                    "gpu2": {"type": "ssh", "enabled": True, "ssh_host": "gpu2", "local_port": 11435, "url": "http://127.0.0.1:11435"},
+                },
+                "roles": {
+                    "code-fast": {"backend": "local", "model": "qwen2.5-coder:7b"},
+                    "gpu2-coder": {"backend": "gpu2", "model": "qwen2.5-coder:7b"},
+                },
+                "pools": {
+                    "auto-code": {"strategy": "fastest", "targets": ["code-fast", "gpu2-coder", "gpu2/qwen3:8b"]},
+                },
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(initial, f)
+
+            with mock.patch.object(core, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(nodes, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(nodes, "stop_backend"):
+                # Reject SSH host starting with '-'
+                bad_node = types.SimpleNamespace(
+                    name="evil", ssh="-oProxyCommand=id", ssh_port=None, remote_port=11434,
+                    local_port=None, url=None, desc="", replace=False, connect=False, auto=False,
+                )
+                with self.assertRaises(SystemExit):
+                    nodes.cmd_node_add(bad_node)
+
+                # Reject role name colliding with existing pool
+                bad_role = types.SimpleNamespace(role="auto-code", node="local", model="qwen3:8b", ctx=8192, desc="")
+                with self.assertRaises(SystemExit):
+                    nodes.cmd_role_add(bad_role)
+
+                # Removing node prunes both deleted roles and <node>/<model> targets from pools
+                nodes.cmd_node_remove(types.SimpleNamespace(name="gpu2", keep_roles=False, force=False))
+                updated = core.load_config()
+                self.assertNotIn("gpu2", updated["backends"])
+                self.assertNotIn("gpu2-coder", updated["roles"])
+                self.assertEqual(updated["pools"]["auto-code"]["targets"], ["code-fast"])
+
+                # Removing role prunes it from pools too
+                nodes.cmd_role_remove(types.SimpleNamespace(role="code-fast"))
+                updated2 = core.load_config()
+                self.assertEqual(updated2["pools"]["auto-code"]["targets"], [])
+
+    def test_build_ssh_tunnel_cmd_uses_end_of_options_and_rejects_leading_dash(self):
+        cmd, _, _ = core.build_ssh_tunnel_cmd({"ssh_host": "gpu2", "local_port": 11435, "remote_port": 11434})
+        self.assertEqual(cmd[-2:], ["--", "gpu2"])
+        with self.assertRaises(ValueError):
+            core.build_ssh_tunnel_cmd({"ssh_host": "-oProxyCommand=sh", "local_port": 11435})
 
     def test_opencode_default_permissions_and_agents(self):
         perms = opencode._default_opencode_permissions()
@@ -99,13 +221,46 @@ class TestModelsAndOpenCode(unittest.TestCase):
 
     def test_zero_role_ask_resolution(self):
         cfg = {
-            "backends": {"local": {}, "lou": {}},
+            "backends": {"local": {}, "gpu2": {}},
             "roles": {"code-fast": {}},
-            "pools": {"auto-agent": {}},
+            "pools": {"auto-agent": {}, "auto-code": {}},
         }
         self.assertEqual(chat.resolve_ask_args(cfg, ["explain", "this"]), ("auto-agent", "explain this"))
         self.assertEqual(chat.resolve_ask_args(cfg, ["code-fast", "write", "tests"]), ("code-fast", "write tests"))
-        self.assertEqual(chat.resolve_ask_args(cfg, ["lou/qwen3:4b", "hi"]), ("lou/qwen3:4b", "hi"))
+        self.assertEqual(chat.resolve_ask_args(cfg, ["gpu2/qwen3:4b", "hi"]), ("gpu2/qwen3:4b", "hi"))
+        # Single target token with piped stdin routes to that target
+        self.assertEqual(chat.resolve_ask_args(cfg, ["auto-code"], has_stdin=True), ("auto-code", ""))
+        self.assertEqual(chat.resolve_ask_args(cfg, ["auto-code"], has_stdin=False), ("auto-agent", "auto-code"))
+        # Delegate picks configured pools dynamically instead of missing hardcoded roles
+        self.assertEqual(chat._pick_delegate_target(cfg, ("auto-architect", "architect-14b")), "auto-agent")
+        self.assertEqual(chat._pick_delegate_target(cfg, ("auto-code", "code-fast")), "auto-code")
+
+    def test_opencode_preserves_custom_permissions_and_strips_provider_prefix(self):
+        cfg = {
+            "router_host": "127.0.0.1",
+            "router_port": 11400,
+            "backends": {"local": {"url": "http://127.0.0.1:11434", "enabled": True}},
+            "roles": {"chat-general": {"backend": "local", "model": "qwen3:8b", "options": {"num_ctx": 16384}}},
+            "pools": {"auto": {"strategy": "smart", "targets": ["chat-general"]}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            oc_path = os.path.join(td, "opencode.json")
+            with open(oc_path, "w", encoding="utf-8") as f:
+                json.dump({"permission": {"bash": {"*": "deny"}}}, f)
+            args = types.SimpleNamespace(
+                config_dir=td, model="llm-stack/auto", small_model=None, plan_model=None,
+                keep_default_model=False, hybrid=False, local_primary=True,
+                no_agents=True, no_commands=True, no_skill=True,
+                no_permissions=False, reset_permissions=False, no_reload=True, dry_run=False,
+            )
+            with mock.patch.object(opencode, "load_config", return_value=cfg):
+                opencode.cmd_opencode_init(args)
+            with open(oc_path, encoding="utf-8") as f:
+                oc = json.load(f)
+            self.assertEqual(oc["model"], "llm-stack/auto")
+            # Custom user bash permissions must NOT be mutated
+            self.assertEqual(oc["permission"]["bash"], {"*": "deny"})
+            self.assertTrue(os.path.exists(oc_path + ".orig.bak"))
 
     def test_cli_parser_has_all_subcommands(self):
         parser = cli.build_parser()

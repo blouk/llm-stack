@@ -1,12 +1,13 @@
 """Unit tests for llm_stack.review (chunking, AST outlines, static pre-pass, ground truth, straggler rescue)."""
 
-import os
 import socket
+import tempfile
 import threading
 import time
 import types
 import unittest
 from unittest import mock
+import urllib.error
 
 from llm_stack import core, review
 
@@ -76,18 +77,57 @@ class TestReviewChunkingAndOutlines(unittest.TestCase):
         self.assertIn("a.py", inc)
         self.assertIn("b.py", skip)
 
+    def test_static_analysis_ruff_multiletter_and_chunk_scoping(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+            tf.write("x = 1\n")
+            fpath = tf.name
+        try:
+            fake_proc = types.SimpleNamespace(
+                returncode=1,
+                stdout=(
+                    f"{fpath}:10:1: UP035 Import from collections.abc\n"
+                    f"{fpath}:250:5: SIM102 Use a single if statement\n"
+                ),
+            )
+            with mock.patch.object(review.shutil, "which", return_value="/usr/bin/ruff"), \
+                 mock.patch.object(review.subprocess, "run", return_value=fake_proc):
+                findings = review._run_static_analysis([(fpath, "   1 | x = 1")])
+            self.assertIn(fpath, findings)
+            self.assertEqual(len(findings[fpath]), 2)
+            self.assertIn("UP035", findings[fpath][0])
+            self.assertIn("SIM102", findings[fpath][1])
+
+            # Chunk-scoped filtering only injects diagnostics falling within the chunk's line range
+            chunk1_diag = review._filter_static_for_chunk(findings[fpath], (1, 100))
+            chunk2_diag = review._filter_static_for_chunk(findings[fpath], (200, 300))
+            self.assertEqual(len(chunk1_diag), 1)
+            self.assertIn("UP035", chunk1_diag[0])
+            self.assertEqual(len(chunk2_diag), 1)
+            self.assertIn("SIM102", chunk2_diag[0])
+        finally:
+            try:
+                import os as _os
+                _os.remove(fpath)
+            except OSError:
+                pass
+
+    def test_extract_diff_files_finds_existing_paths(self):
+        diff = "diff --git a/router.py b/router.py\n--- a/router.py\n+++ b/router.py\n@@ -1 +1 @@\n-a\n+b\n"
+        self.assertEqual(review._extract_diff_files([("git commit HEAD", diff)]), ["router.py"])
+
 
 class TestReviewStragglerRescue(unittest.TestCase):
     def test_straggler_rescued_without_blocking_on_slow_node(self):
         real_mono = time.monotonic
         t_start = real_mono()
+        release_slow = threading.Event()
 
         def fast_clock():
             return t_start + (real_mono() - t_start) * 30.0
 
         def fake_post(url, payload, timeout=240.0):
             if payload["model"] == "slow-node":
-                time.sleep(5.0)
+                release_slow.wait(timeout=5.0)
                 return ({"message": {"content": "late"}, "eval_count": 6, "eval_duration": 10**9}, "slow", "m")
             time.sleep(0.03)
             return ({"message": {"content": "No concrete bugs found."}, "eval_count": 6, "eval_duration": 10**8}, "fast", "m")
@@ -109,14 +149,17 @@ class TestReviewStragglerRescue(unittest.TestCase):
             return mock.mock_open().return_value if "w" in mode else orig_open(path, mode, *a, **kw)
 
         t0 = real_mono()
-        with mock.patch.object(review, "http_is_up", return_value=True), \
-             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
-             mock.patch.object(review, "http_post_json", side_effect=fake_post), \
-             mock.patch.object(review.time, "monotonic", side_effect=fast_clock), \
-             mock.patch("builtins.open", side_effect=safe_open):
-            review.cmd_review(args)
-        elapsed = real_mono() - t0
-        self.assertLess(elapsed, 2.0)
+        try:
+            with mock.patch.object(review, "http_is_up", return_value=True), \
+                 mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+                 mock.patch.object(review, "http_post_json", side_effect=fake_post), \
+                 mock.patch.object(review.time, "monotonic", side_effect=fast_clock), \
+                 mock.patch("builtins.open", side_effect=safe_open):
+                review.cmd_review(args)
+            elapsed = real_mono() - t0
+            self.assertLess(elapsed, 2.0)
+        finally:
+            release_slow.set()
 
     def test_straggler_rescue_cancels_slow_worker_event(self):
         real_mono = time.monotonic
@@ -229,6 +272,109 @@ class TestReviewStragglerRescue(unittest.TestCase):
             revs = review._discover_reviewers(cfg)
         self.assertEqual(len(revs), 1)
         self.assertEqual(revs[0]["target"], "lou-coder")
+
+    def test_filter_review_noise_drops_multiline_continuations_and_empty_headings(self):
+        items = [("router.py", "\n".join(f"{i:4d} | line {i}" for i in range(1, 51)))]
+        noisy = (
+            "#### CRITICAL\n"
+            "- **router.py** (Line 25): real bug.\n"
+            "  Indented details kept.\n\n"
+            "#### IMPORTANT\n"
+            "- **router.py** (Line 999): hallucinated line.\n"
+            "  Orphaned detail that must also be dropped.\n"
+        )
+        cleaned = review._filter_review_noise(noisy, items)
+        self.assertIn("#### CRITICAL", cleaned)
+        self.assertIn("Indented details kept.", cleaned)
+        self.assertNotIn("#### IMPORTANT", cleaned)
+        self.assertNotIn("Orphaned detail", cleaned)
+
+    def test_http_post_json_http_error_preserves_body(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def _serve_400():
+            try:
+                conn, _ = srv.accept()
+                conn.recv(4096)
+                body = b'{"error":"bad request detail"}'
+                conn.sendall(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                conn.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=_serve_400, daemon=True).start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                core.http_post_json(
+                    f"http://127.0.0.1:{port}/api/chat",
+                    {"model": "m"},
+                    timeout=5.0,
+                    cancel_event=threading.Event(),
+                )
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertIn(b"bad request detail", ctx.exception.read())
+        finally:
+            srv.close()
+
+    def test_original_worker_failure_during_active_hedge_does_not_duplicate(self):
+        real_mono = time.monotonic
+        t_start = real_mono()
+        hedge_started = threading.Event()
+        slow_hdr = [None]
+        call_counts = {}
+
+        def fast_clock():
+            return t_start + (real_mono() - t_start) * 40.0
+
+        def fake_post(url, payload, timeout=240.0, cancel_event=None):
+            user_msg = payload["messages"][1]["content"]
+            first_hdr = user_msg.splitlines()[2]
+            if payload["model"] == "slow-node":
+                slow_hdr[0] = first_hdr
+                # Wait until fast-node starts hedging this chunk, then fail!
+                hedge_started.wait(timeout=2.0)
+                raise RuntimeError("slow node timed out")
+            if slow_hdr[0] and first_hdr == slow_hdr[0]:
+                # This is the hedge call: wake slow-node so it fails mid-hedge
+                hedge_started.set()
+                time.sleep(0.08)
+            call_counts[first_hdr] = call_counts.get(first_hdr, 0) + 1
+            time.sleep(0.02)
+            return ({"message": {"content": "No concrete bugs found."}, "eval_count": 6, "eval_duration": 10**8}, "fast", "m")
+
+        fake_reviewers = [
+            {"node": "local", "target": "fast-node", "model": "m", "ctx": 16384},
+            {"node": "gpu2", "target": "slow-node", "model": "m", "ctx": 8192},
+        ]
+        args = types.SimpleNamespace(
+            diff=False, branch=None, commit=None, files=["cli.py"], ext=None,
+            list_files=False, chunk_size=4000, max_chunks=24, no_chunk=False,
+            max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
+            raw=False, no_synth=True, synth_role=None, no_static=True,
+            think=False, save=None,
+        )
+        orig_open = open
+
+        def safe_open(path, mode="r", *a, **kw):
+            return mock.mock_open().return_value if "w" in mode else orig_open(path, mode, *a, **kw)
+
+        with mock.patch.object(review, "http_is_up", return_value=True), \
+             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+             mock.patch.object(review, "http_post_json", side_effect=fake_post), \
+             mock.patch.object(review.time, "monotonic", side_effect=fast_clock), \
+             mock.patch("builtins.open", side_effect=safe_open):
+            review.cmd_review(args)
+
+        # Every chunk was completed at most once by fast-node (no duplicate re-queue)
+        self.assertTrue(all(cnt == 1 for cnt in call_counts.values()), f"Unexpected duplicate counts: {call_counts}")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 
 import unittest
 
+from unittest import mock
+
 from llm_stack import autoconfig
 
 
@@ -24,6 +26,50 @@ class TestHardwareAutoConfig(unittest.TestCase):
         self.assertEqual(hw["gpu_vendor"], "amd")
         self.assertAlmostEqual(hw["vram_gb"], 6.0)
         self.assertTrue(hw["gpu"].startswith("Advanced Micro Devices"))
+
+    def test_parse_hardware_probe_multi_drm_picks_max_and_intel_vendor(self):
+        # iGPU card0 (512 MB) + dGPU card1 (8 GB) should pick 8 GB and prefer AMD over Intel PCI
+        out_dual = (
+            "RAM_KB=33554432\n"
+            "DRM_VRAM_B=536870912\n"
+            "DRM_VRAM_B=8589934592\n"
+            "PCI_GPU=00:02.0 VGA compatible controller: Intel Corporation UHD Graphics\n"
+            "PCI_GPU=01:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] RX 6600\n"
+        )
+        hw = autoconfig.parse_hardware_probe(out_dual)
+        self.assertAlmostEqual(hw["vram_gb"], 8.0)
+        self.assertEqual(hw["gpu_vendor"], "amd")
+        self.assertIn("RX 6600", hw["gpu"])
+
+        # Intel Arc discrete GPU with DRM_VRAM_B must report vendor 'intel', not 'amd'
+        out_intel = (
+            "RAM_KB=16777216\n"
+            "DRM_VRAM_B=8589934592\n"
+            "PCI_GPU=03:00.0 VGA compatible controller: Intel Corporation DG2 [Arc A750]\n"
+        )
+        hw_i = autoconfig.parse_hardware_probe(out_intel)
+        self.assertEqual(hw_i["gpu_vendor"], "intel")
+        self.assertAlmostEqual(hw_i["vram_gb"], 8.0)
+
+    def test_probe_node_models_bench_sets_tps_only_on_probed_model(self):
+        tags = {
+            "models": [
+                {"name": "qwen2.5-coder:7b", "size": 4_500_000_000},
+                {"name": "glm-4.7-flash:latest", "size": 18_000_000_000},
+            ]
+        }
+
+        def fake_post(url, payload, timeout=4.0):
+            if url.endswith("/api/show"):
+                return {"details": {}, "capabilities": ["tools"]}, "local", payload["name"]
+            return {"eval_count": 12, "eval_duration": 200_000_000}, "local", payload["model"]
+
+        with mock.patch.object(autoconfig, "http_get_json", return_value=tags), \
+             mock.patch.object(autoconfig, "http_post_json", side_effect=fake_post):
+            models = autoconfig.probe_node_models("http://127.0.0.1:11434", bench=True)
+        by_name = {m["name"]: m for m in models}
+        self.assertAlmostEqual(by_name["qwen2.5-coder:7b"]["tps"], 60.0)
+        self.assertIsNone(by_name["glm-4.7-flash:latest"]["tps"])
 
     def test_recommend_options_scales_with_vram_and_ram(self):
         # 8 GB VRAM + 4.4 GB 7B -> comfortable 16k

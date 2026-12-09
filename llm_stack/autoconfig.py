@@ -7,6 +7,7 @@ import time
 
 from .core import (
     CONFIG_PATH,
+    base_model_key,
     http_get_json,
     http_post_json,
     is_enabled,
@@ -25,12 +26,13 @@ _HW_PROBE_SH = (
     'for f in /sys/class/drm/card*/device/mem_info_vram_total; do '
     '  if [ -r "$f" ]; then '
     '    vb=$(cat "$f" 2>/dev/null || echo 0); '
-    '    [ "${vb:-0}" -gt 0 ] 2>/dev/null && echo "DRM_VRAM_B=$vb" && break; '
+    '    [ "${vb:-0}" -gt 0 ] 2>/dev/null && echo "DRM_VRAM_B=$vb"; '
     '  fi; '
     'done; '
     'if command -v lspci >/dev/null 2>&1; then '
-    '  gpu=$(lspci 2>/dev/null | grep -iE "vga|3d|display" | head -n1 | sed "s/^[^:]*: //"); '
-    '  [ -n "$gpu" ] && echo "PCI_GPU=$gpu"; '
+    '  lspci 2>/dev/null | grep -iE "vga|3d|display" | while IFS= read -r line; do '
+    '    [ -n "$line" ] && echo "PCI_GPU=$line"; '
+    '  done; '
     'fi'
 )
 
@@ -38,7 +40,8 @@ _HW_PROBE_SH = (
 def parse_hardware_probe(output):
     """Parse key=value lines emitted by _HW_PROBE_SH into a normalized hardware dict."""
     hw = {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "cpu"}
-    pci_gpu = None
+    drm_vram_max_gb = 0.0
+    pci_gpus = []
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
         if line.startswith("RAM_KB="):
@@ -57,25 +60,49 @@ def parse_hardware_probe(output):
                     hw["vram_gb"] = round(float(parts[1]) / 1024.0, 1)
                 except ValueError:
                     pass
-        elif line.startswith("DRM_VRAM_B=") and hw["vram_gb"] == 0.0:
+        elif line.startswith("DRM_VRAM_B="):
             try:
                 vram_b = int(line.split("=", 1)[1].strip())
                 if vram_b > 0:
-                    hw["vram_gb"] = round(vram_b / (1024 ** 3), 1)
-                    hw["gpu_vendor"] = "amd"
+                    drm_vram_max_gb = max(drm_vram_max_gb, round(vram_b / (1024 ** 3), 1))
             except ValueError:
                 pass
         elif line.startswith("PCI_GPU="):
             raw_pci = line.split("=", 1)[1].strip()
-            pci_gpu = re.sub(r"^[0-9a-fA-F:.]+\s+[^:]+:\s*", "", raw_pci)
+            cleaned = re.sub(r"^[0-9a-fA-F:.]+\s+[^:]+:\s*", "", raw_pci)
+            if cleaned:
+                pci_gpus.append(cleaned)
 
-    if not hw["gpu"] and pci_gpu:
-        hw["gpu"] = pci_gpu
-        low = pci_gpu.lower()
+    if hw["vram_gb"] == 0.0 and drm_vram_max_gb > 0.0:
+        hw["vram_gb"] = drm_vram_max_gb
+
+    if not hw["gpu"] and pci_gpus:
+        # Prefer discrete NVIDIA/AMD GPU over integrated Intel/generic graphics when multiple adapters exist
+        def _is_amd(low_name):
+            return "amd" in low_name or "radeon" in low_name or bool(re.search(r"\bati\b", low_name))
+
+        def _pci_rank(name):
+            low = name.lower()
+            if "nvidia" in low:
+                return 3
+            if _is_amd(low):
+                return 2
+            if "intel" in low:
+                return 1
+            return 0
+
+        chosen_pci = max(pci_gpus, key=_pci_rank)
+        hw["gpu"] = chosen_pci
+        low = chosen_pci.lower()
         if "nvidia" in low:
             hw["gpu_vendor"] = "nvidia"
-        elif "amd" in low or "radeon" in low or "ati" in low:
+        elif _is_amd(low):
             hw["gpu_vendor"] = "amd"
+        elif "intel" in low:
+            hw["gpu_vendor"] = "intel"
+
+    if hw["gpu_vendor"] == "cpu" and drm_vram_max_gb > 0.0:
+        hw["gpu_vendor"] = "amd"
     return hw
 
 
@@ -85,13 +112,13 @@ def probe_node_hardware(binfo):
     if btype == "local":
         cmd = ["sh", "-c", _HW_PROBE_SH]
     elif btype == "ssh":
-        ssh_host = binfo.get("ssh_host")
-        if not ssh_host:
+        ssh_host = (binfo.get("ssh_host") or "").strip()
+        if not ssh_host or ssh_host.startswith("-"):
             return {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
         if binfo.get("ssh_port"):
             cmd += ["-p", str(binfo["ssh_port"])]
-        cmd += [ssh_host, _HW_PROBE_SH]
+        cmd += ["--", ssh_host, _HW_PROBE_SH]
     else:
         return {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}
 
@@ -118,13 +145,7 @@ def parse_param_size(param_str, model_name=""):
 
 def _base_model_key(name):
     """Normalize baked context suffixes (e.g. 'qwen2.5-coder:7b-16k' -> 'qwen2.5-coder:7b')."""
-    if ":" not in name:
-        return name.lower()
-    repo, tag = name.split(":", 1)
-    tag_clean = re.sub(r"-\d+k$", "", tag.lower())
-    if re.fullmatch(r"\d+k", tag_clean):
-        tag_clean = "latest"
-    return f"{repo.lower()}:{tag_clean}"
+    return base_model_key(name)
 
 
 def _infer_has_tools(capabilities, model_name, family=""):
@@ -218,8 +239,7 @@ def probe_node_models(burl, bench=False, hw=None):
             eval_c = body.get("eval_count", 0)
             eval_ns = body.get("eval_duration", 0)
             tps = (eval_c / (eval_ns / 1e9)) if eval_ns else (eval_c / max(0.1, time.monotonic() - t0))
-            for m in models:
-                m["tps"] = round(tps, 1)
+            probe_m["tps"] = round(tps, 1)
         except Exception:
             pass
 
@@ -413,7 +433,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
                         m["params_b"],
                     ),
                 )
-                rname = "chat-general" if is_local else f"{bname}-agent"
+                rname = "chat-general" if (is_local and "chat-general" not in roles) else f"{bname}-agent"
                 rname, opts = _add_role(
                     rname,
                     chosen,
@@ -441,7 +461,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
                 code_candidates.append(((-rank_idx - 2, chosen["params_b"]), rname))
             elif coder_pool:
                 chosen = max(coder_pool, key=lambda m: (m["has_tools"], m["params_b"], recommend_options(hw, m)["num_ctx"]))
-                rname = "code-fast" if is_local else f"{bname}-coder"
+                rname = "code-fast" if (is_local and "code-fast" not in roles) else f"{bname}-coder"
                 rname, opts = _add_role(
                     rname,
                     chosen,
@@ -484,7 +504,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
                     m["params_b"],
                 ),
             )
-            rname = "chat-general" if is_local else f"{bname}-agent"
+            rname = "chat-general" if (is_local and "chat-general" not in roles) else f"{bname}-agent"
             rname, opts = _add_role(
                 rname,
                 best_agent,
@@ -496,7 +516,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
 
         if coder_pool:
             best_coder = max(coder_pool, key=lambda m: (m["params_b"], recommend_options(hw, m)["num_ctx"]))
-            rname = "code-fast" if is_local else f"{bname}-coder"
+            rname = "code-fast" if (is_local and "code-fast" not in roles) else f"{bname}-coder"
             rname, opts = _add_role(
                 rname,
                 best_coder,
@@ -631,14 +651,22 @@ def probe_cluster(cfg, bench=False):
         return reports
 
     def _probe_one(bname, binfo):
+        burl = binfo.get("url")
+        if not burl:
+            return bname, {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}, None
         hw = probe_node_hardware(binfo)
-        models = probe_node_models(binfo["url"], bench=bench, hw=hw)
+        models = probe_node_models(burl, bench=bench, hw=hw)
         return bname, hw, models
 
     with ThreadPoolExecutor(max_workers=len(enabled)) as pool:
-        futs = [pool.submit(_probe_one, name, binfo) for name, binfo in enabled]
+        futs = {pool.submit(_probe_one, name, binfo): name for name, binfo in enabled}
         for fut in as_completed(futs):
-            bname, hw, models = fut.result()
+            bname = futs[fut]
+            try:
+                bname, hw, models = fut.result()
+            except Exception as exc:
+                print(f"[skip] Node '{bname}' probe failed ({exc})")
+                continue
             if models is not None:
                 reports[bname] = {"hw": hw, "models": models}
             else:
