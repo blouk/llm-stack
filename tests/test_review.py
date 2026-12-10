@@ -14,10 +14,63 @@ from llm_stack import core, review
 
 class TestReviewChunkingAndOutlines(unittest.TestCase):
     def test_compute_chunk_budget_adapts_to_min_ctx(self):
-        self.assertEqual(review._compute_chunk_budget([{"ctx": 8192}]), 17076)
-        self.assertEqual(review._compute_chunk_budget([{"ctx": 16384}]), 24000)
-        self.assertEqual(review._compute_chunk_budget([{"ctx": 8192}, {"ctx": 16384}]), 17076)
+        self.assertEqual(review._compute_chunk_budget([{"ctx": 8192}]), 11862)
+        self.assertEqual(review._compute_chunk_budget([{"ctx": 16384}]), 16000)
+        self.assertEqual(review._compute_chunk_budget([{"ctx": 8192}, {"ctx": 16384}]), 11862)
+        self.assertEqual(
+            review._compute_chunk_budget([{"ctx": 16384, "model": "qwen2.5-coder:7b-16k"}]),
+            10000,
+        )
+        self.assertEqual(
+            review._compute_chunk_budget([{"ctx": 16384, "model": "qwen3-coder:30b-16k"}]),
+            16000,
+        )
         self.assertEqual(review._compute_chunk_budget([{"ctx": 8192}], explicit_chunk_size=12000), 12000)
+
+    def test_build_review_chunks_preserves_small_file_order_before_large_file(self):
+        big = "\n".join(f"{i:4d} | def f{i}(): return {i}" for i in range(1, 300))
+        chunks, inc, skip, omitted = review._build_review_chunks(
+            [("small_first.py", "   1 | x = 1"), ("big.py", big), ("small_last.py", "   1 | y = 2")],
+            chunk_chars=2500,
+            max_chunks=2,
+        )
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0]["files"], ["small_first.py"])
+        self.assertEqual(chunks[1]["files"], ["big.py"])
+        self.assertIn("small_first.py", inc)
+        self.assertIn("small_last.py", skip)
+        self.assertGreater(omitted, 0)
+
+    def test_review_file_priority_places_prod_code_before_tests_and_docs(self):
+        self.assertLess(
+            review._review_file_priority("llm_stack/chat.py", "/tmp/chat.py"),
+            review._review_file_priority("tests/test_chat.py", "/tmp/test_chat.py"),
+        )
+        self.assertLess(
+            review._review_file_priority("tests/test_chat.py", "/tmp/test_chat.py"),
+            review._review_file_priority("config.example.json", "/tmp/config.example.json"),
+        )
+        self.assertLess(
+            review._review_file_priority("config.example.json", "/tmp/config.example.json"),
+            review._review_file_priority("README.md", "/tmp/README.md"),
+        )
+
+    def test_is_clean_review_and_strip_checked_lines(self):
+        self.assertTrue(review._is_clean_review(""))
+        self.assertTrue(review._is_clean_review("No concrete bugs found."))
+        self.assertTrue(review._is_clean_review("Checked: build_parser, main\nNone."))
+        self.assertTrue(review._is_clean_review("Checked: _foo\nNo issues found in this slice."))
+        self.assertTrue(review._is_clean_review("#### CRITICAL\nNone.\n#### IMPORTANT\n- None."))
+
+        finding = "Checked: _foo, _bar\n- **cli.py** (Line 10): [IMPORTANT] bug — fix"
+        self.assertFalse(review._is_clean_review(finding))
+        self.assertEqual(
+            review._strip_checked_lines(finding),
+            "- **cli.py** (Line 10): [IMPORTANT] bug — fix",
+        )
+        self.assertFalse(
+            review._is_clean_review("No issues found in foo(), however bar() leaks a socket on line 42.")
+        )
 
     def test_extract_python_ast_outline(self):
         code = "def alpha():\n    return 1\n\nclass Handler:\n    def do_GET(self):\n        pass\n    def do_POST(self):\n        pass\n"
@@ -138,7 +191,7 @@ class TestReviewStragglerRescue(unittest.TestCase):
         ]
         args = types.SimpleNamespace(
             diff=False, branch=None, commit=None, files=["router.py"], ext=None,
-            list_files=False, chunk_size=14000, max_chunks=24, no_chunk=False,
+            list_files=False, chunk_size=2000, max_chunks=24, no_chunk=False,
             max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
             raw=False, no_synth=True, synth_role=None, no_static=True,
             think=False, save=None,
@@ -185,7 +238,7 @@ class TestReviewStragglerRescue(unittest.TestCase):
         ]
         args = types.SimpleNamespace(
             diff=False, branch=None, commit=None, files=["router.py"], ext=None,
-            list_files=False, chunk_size=14000, max_chunks=24, no_chunk=False,
+            list_files=False, chunk_size=2000, max_chunks=24, no_chunk=False,
             max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
             raw=False, no_synth=True, synth_role=None, no_static=True,
             think=False, save=None,
@@ -392,10 +445,30 @@ class TestReviewStragglerRescue(unittest.TestCase):
                 lou_calls[0] += 1
                 if lou_calls[0] == 1:
                     # Lou succeeds very fast on first chunk, then disconnects on second chunk
-                    return ({"message": {"content": "No concrete bugs found."}, "eval_count": 100, "eval_duration": 10**8}, "lou", "m")
+                    return (
+                        {
+                            "message": {
+                                "content": "Checked: build_parser\n- **cli.py** (Line 10): [IMPORTANT] sample finding — sample fix."
+                            },
+                            "eval_count": 100,
+                            "eval_duration": 10**8,
+                        },
+                        "lou",
+                        "m",
+                    )
                 raise RuntimeError("lou SSH tunnel dropped")
             time.sleep(0.03)
-            return ({"message": {"content": "No concrete bugs found."}, "eval_count": 10, "eval_duration": 10**8}, "local", "m")
+            return (
+                {
+                    "message": {
+                        "content": "Checked: main\n- **cli.py** (Line 20): [IMPORTANT] another finding — another fix."
+                    },
+                    "eval_count": 10,
+                    "eval_duration": 10**8,
+                },
+                "local",
+                "m",
+            )
 
         fake_reviewers = [
             {"node": "local", "target": "chat-general", "model": "m", "ctx": 16384},
@@ -565,7 +638,7 @@ class TestReviewStragglerRescue(unittest.TestCase):
         fake_reviewers = [{"node": "local", "target": "chat-general", "model": "m", "ctx": 16384}]
         args = types.SimpleNamespace(
             diff=False, branch=None, commit=None, files=["router.py"], ext=None,
-            list_files=False, chunk_size=4000, max_chunks=10, no_chunk=False,
+            list_files=False, chunk_size=2000, max_chunks=10, no_chunk=False,
             max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
             raw=False, no_synth=True, synth_role=None, no_static=True,
             think=False, save=None, fast=False,
@@ -609,6 +682,152 @@ class TestReviewStragglerRescue(unittest.TestCase):
                 self.assertEqual(found, [_os.path.relpath(spaced, sub)])
             finally:
                 _os.chdir(orig_cwd)
+
+    def test_synthesis_short_circuits_when_all_chunks_clean(self):
+        synth_calls = []
+
+        def fake_post(url, payload, timeout=240.0, cancel_event=None):
+            sys_msg = payload["messages"][0]["content"]
+            if "skeptical lead developer" in sys_msg:
+                synth_calls.append(payload)
+            return (
+                {"message": {"content": "Checked: build_parser, main\nNone."}, "eval_count": 14, "eval_duration": 10**8},
+                "local",
+                "m",
+            )
+
+        fake_reviewers = [{"node": "local", "target": "code-fast", "model": "qwen2.5-coder:7b-16k", "ctx": 16384}]
+        args = types.SimpleNamespace(
+            diff=False, branch=None, commit=None, files=["cli.py"], ext=None,
+            list_files=False, chunk_size=6000, max_chunks=24, no_chunk=False,
+            max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
+            raw=False, no_synth=False, synth_role=None, no_static=True,
+            think=False, save=None, fast=False,
+        )
+        orig_open = open
+        written = {}
+
+        class _CaptureWrite:
+            def __init__(self, path):
+                self._path = path
+                self._buf = []
+
+            def write(self, data):
+                self._buf.append(data)
+                return len(data)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                written[self._path] = "".join(self._buf)
+
+        def safe_open(path, mode="r", *a, **kw):
+            return _CaptureWrite(path) if "w" in mode else orig_open(path, mode, *a, **kw)
+
+        with mock.patch.object(review, "http_is_up", return_value=True), \
+             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+             mock.patch.object(review, "http_post_json", side_effect=fake_post), \
+             mock.patch("builtins.open", side_effect=safe_open):
+            review.cmd_review(args)
+
+        self.assertEqual(synth_calls, [])
+        saved_reports = "\n".join(written.values())
+        self.assertIn("No concrete bugs were found.", saved_reports)
+
+    def test_synthesis_forwards_only_non_clean_chunks_without_checked_preamble(self):
+        chunk_seen = [0]
+        synth_user_msgs = []
+
+        def fake_post(url, payload, timeout=240.0, cancel_event=None):
+            sys_msg = payload["messages"][0]["content"]
+            if "skeptical lead developer" in sys_msg:
+                synth_user_msgs.append(payload["messages"][1]["content"])
+                return (
+                    {
+                        "message": {
+                            "content": "#### IMPORTANT\n- **cli.py** (Line 20): [IMPORTANT] real bug — fix it."
+                        },
+                        "eval_count": 20,
+                        "eval_duration": 10**8,
+                    },
+                    "local",
+                    "m",
+                )
+            chunk_seen[0] += 1
+            if chunk_seen[0] == 1:
+                content = "Checked: build_parser\nNone."
+            else:
+                content = "Checked: main\n- **cli.py** (Line 20): [IMPORTANT] real bug — fix it."
+            return ({"message": {"content": content}, "eval_count": 20, "eval_duration": 10**8}, "local", "m")
+
+        fake_reviewers = [{"node": "local", "target": "code-fast", "model": "qwen2.5-coder:7b-16k", "ctx": 16384}]
+        args = types.SimpleNamespace(
+            diff=False, branch=None, commit=None, files=["cli.py"], ext=None,
+            list_files=False, chunk_size=12000, max_chunks=24, no_chunk=False,
+            max_chars=None, roles=None, deep=False, max_tokens=None, focus="",
+            raw=False, no_synth=False, synth_role=None, no_static=True,
+            think=False, save=None, fast=False,
+        )
+        orig_open = open
+
+        def safe_open(path, mode="r", *a, **kw):
+            return mock.mock_open().return_value if "w" in mode else orig_open(path, mode, *a, **kw)
+
+        with mock.patch.object(review, "http_is_up", return_value=True), \
+             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+             mock.patch.object(review, "http_post_json", side_effect=fake_post), \
+             mock.patch("builtins.open", side_effect=safe_open):
+            review.cmd_review(args)
+
+        self.assertEqual(len(synth_user_msgs), 1)
+        self.assertIn("real bug", synth_user_msgs[0])
+        self.assertNotIn("Checked: main", synth_user_msgs[0])
+        self.assertNotIn("Checked: build_parser", synth_user_msgs[0])
+        self.assertNotIn("None.", synth_user_msgs[0])
+
+    def test_discover_reviewers_prefers_warm_vram_model_on_constrained_gpu(self):
+        cfg = {
+            "backends": {
+                "local": {"url": "http://127.0.0.1:11434", "enabled": True, "vram_constrained": True},
+                "lou": {"url": "http://127.0.0.1:11435", "enabled": True, "vram_constrained": True},
+            },
+            "roles": {
+                "code-fast": {"backend": "local", "model": "qwen2.5-coder:7b-16k", "options": {"num_ctx": 16384}},
+                "chat-general": {
+                    "backend": "local",
+                    "model": "qwen3:8b-16k",
+                    "options": {"num_ctx": 16384},
+                    "tier": "agent",
+                },
+                "lou-coder": {"backend": "lou", "model": "qwen2.5-coder:7b-8k", "options": {"num_ctx": 8192}, "tier": "coder"},
+                "lou-deep": {"backend": "lou", "model": "qwen3-coder:30b-16k", "options": {"num_ctx": 16384}, "tier": "deep"},
+            },
+            "pools": {"auto": {"strategy": "smart", "targets": ["chat-general", "lou-deep"]}},
+        }
+        online_map = {
+            "local": ["qwen2.5-coder:7b-16k", "qwen3:8b-16k"],
+            "lou": ["qwen2.5-coder:7b-8k", "qwen3-coder:30b-16k"],
+        }
+        warm_map = {
+            "local": {"qwen3:8b-16k"},
+            "lou": {"qwen3-coder:30b-16k"},
+        }
+        with mock.patch.object(review, "_probe_online_backends", return_value=online_map), \
+             mock.patch.object(review, "_probe_warm_vram_models", return_value=warm_map):
+            revs_warm = review._discover_reviewers(cfg, deep=False)
+        by_node = {r["node"]: r["target"] for r in revs_warm}
+        # Zero-Swap: avoids evicting warm qwen3:8b-16k on local and warm qwen3-coder:30b-16k on lou
+        self.assertEqual(by_node["local"], "chat-general")
+        self.assertEqual(by_node["lou"], "lou-deep")
+
+        # When completely cold, standard review falls back to fast coder 7B models
+        with mock.patch.object(review, "_probe_online_backends", return_value=online_map), \
+             mock.patch.object(review, "_probe_warm_vram_models", return_value={}):
+            revs_cold = review._discover_reviewers(cfg, deep=False)
+        by_node_cold = {r["node"]: r["target"] for r in revs_cold}
+        self.assertEqual(by_node_cold["local"], "code-fast")
+        self.assertEqual(by_node_cold["lou"], "lou-coder")
 
 
 if __name__ == "__main__":

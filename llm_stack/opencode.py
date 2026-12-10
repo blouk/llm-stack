@@ -1,4 +1,4 @@
-"""OpenCode provider, subagents, safe permissions, and global skill integration."""
+"""OpenCode provider configuration, 7-agent wiring, hybrid mode, and status CLI commands."""
 
 import copy
 import json
@@ -8,9 +8,14 @@ import subprocess
 import sys
 
 from .core import atomic_write_text, is_enabled, load_config, router_is_up, router_url
-from .nodes import _resolve_target_meta
+from .opencode_templates import (
+    default_opencode_permissions as _default_opencode_permissions,
+    render_opencode_agents as _render_opencode_agents,
+    render_opencode_commands as _render_opencode_commands,
+    render_opencode_skill as _render_opencode_skill,
+)
+from .registry import resolve_target_meta as _resolve_target_meta
 
-# --- OPENCODE INTEGRATION ---
 
 def _default_opencode_dir(custom_dir=None):
     if custom_dir:
@@ -23,47 +28,30 @@ def _default_opencode_dir(custom_dir=None):
 def _build_opencode_models(cfg):
     """Build OpenCode provider model definitions for enabled pools and roles."""
     models = {}
-    pools = cfg.get("pools", {})
-    roles = cfg.get("roles", {})
-    backends = cfg.get("backends", {})
+    pools, roles, backends = cfg.get("pools", {}), cfg.get("roles", {}), cfg.get("backends", {})
 
     for pname, pinfo in pools.items():
         targets = pinfo.get("targets", [])
-        ctxs = []
-        active = 0
-        for t in targets:
-            _, _, ctx, enabled = _resolve_target_meta(cfg, t)
-            if enabled:
-                active += 1
-                ctxs.append(ctx)
-        if active == 0:
+        ctxs = [ctx for t in targets for _, _, ctx, en in (_resolve_target_meta(cfg, t),) if en]
+        if not ctxs:
             continue
         strategy = pinfo.get("strategy", "least-busy")
-        # Smart pools hard-filter candidates by prompt token estimate, so they safely expose max(ctxs)
-        pool_ctx = (max(ctxs) if strategy == "smart" else min(ctxs)) if ctxs else 8192
+        pool_ctx = max(ctxs) if strategy == "smart" else min(ctxs)
         models[pname] = {
             "name": f"[pool:{strategy}] {', '.join(targets)}",
-            "limit": {
-                "context": pool_ctx,
-                "output": min(4096, max(1024, pool_ctx // 2)),
-            },
+            "limit": {"context": pool_ctx, "output": min(4096, max(1024, pool_ctx // 2))},
         }
 
     for rname, rinfo in roles.items():
-        bname = rinfo.get("backend")
-        model_name = rinfo.get("model")
+        bname, model_name = rinfo.get("backend"), rinfo.get("model")
         binfo = backends.get(bname) if bname else None
         if not (binfo and model_name and is_enabled(binfo)):
             continue
         ctx = int(rinfo.get("options", {}).get("num_ctx", 8192))
         models[rname] = {
             "name": f"[{bname}] {model_name}",
-            "limit": {
-                "context": ctx,
-                "output": min(4096, max(1024, ctx // 2)),
-            },
+            "limit": {"context": ctx, "output": min(4096, max(1024, ctx // 2))},
         }
-
     return models
 
 
@@ -72,111 +60,6 @@ def _pick_first_available(candidates, available):
         if c in available:
             return c
     return next(iter(available.keys()), None)
-
-
-def _default_opencode_permissions():
-    """Safe default OpenCode permissions for local LLM workflows."""
-    return {
-        "edit": "ask",
-        "bash": {
-            "*": "ask",
-            "git status*": "allow",
-            "git diff*": "allow",
-            "git log*": "allow",
-            "git show*": "allow",
-            "llm-stack status*": "allow",
-            "llm-stack stats*": "allow",
-            "llm-stack review*": "allow",
-            "git push*": "deny",
-        },
-    }
-
-
-def _render_opencode_agents(primary_plan, primary_code, primary_review=None):
-    review_model = primary_review or primary_plan
-    return {
-        "review.md": (
-            "---\n"
-            "description: Strict read-only code reviewer running via llm-stack (Tab-switchable primary agent)\n"
-            "mode: primary\n"
-            f"model: llm-stack/{review_model}\n"
-            "permission:\n"
-            "  edit: deny\n"
-            "  bash: deny\n"
-            "---\n"
-            "You are a strict, read-only senior code reviewer running via llm-stack.\n"
-            "Inspect ONLY real files you have read; NEVER invent missing files, endpoints, or frameworks.\n"
-            "Report concrete, verifiable bugs, crashes, race conditions, and security issues ordered by severity with exact file paths and line numbers.\n"
-            "If no real bugs exist, say so concisely. Never attempt to edit files or run shell commands.\n"
-        ),
-        "llm-architect.md": (
-            "---\n"
-            "description: Architecture, planning, and deep technical analysis offloaded via llm-stack\n"
-            "mode: subagent\n"
-            f"model: llm-stack/{primary_plan}\n"
-            "permission:\n"
-            "  edit: deny\n"
-            "  bash: deny\n"
-            "---\n"
-            "You are a concise software architect running via llm-stack.\n"
-            "Analyze the codebase, identify edge cases and risks, and produce clear, actionable implementation plans.\n"
-            "Do not edit files or run shell commands; return concrete file paths, line references, and step-by-step recommendations.\n"
-        ),
-        "llm-coder.md": (
-            "---\n"
-            "description: Parallel coding worker load-balanced across active llm-stack GPUs\n"
-            "mode: subagent\n"
-            f"model: llm-stack/{primary_code}\n"
-            "permission:\n"
-            "  edit: ask\n"
-            "  bash:\n"
-            '    "*": ask\n'
-            '    "git commit*": deny\n'
-            '    "git push*": deny\n'
-            '    "git reset*": deny\n'
-            '    "rm -rf*": deny\n'
-            "---\n"
-            "You are a focused implementation worker running on llm-stack's load-balanced coding pool.\n"
-            "Implement scoped edits cleanly, verify syntax or tests when possible, and keep responses concise.\n"
-            "Never run git commit or git push.\n"
-        ),
-        "llm-reviewer.md": (
-            "---\n"
-            "description: Code reviewer running on secondary GPU with automatic fallback via llm-stack\n"
-            "mode: subagent\n"
-            f"model: llm-stack/{review_model}\n"
-            "permission:\n"
-            "  edit: deny\n"
-            "  bash: deny\n"
-            "---\n"
-            "You are a strict code reviewer running via llm-stack.\n"
-            "Inspect changes for bugs, security issues, concurrency hazards, and missing edge cases.\n"
-            "Report findings ordered by severity with file paths and line numbers. Do not edit files or run shell commands.\n"
-        ),
-    }
-
-
-def _render_opencode_commands():
-    """Render global OpenCode slash commands (/review and /stack)."""
-    return {
-        "review.md": (
-            "---\n"
-            "description: Run parallel multi-GPU code review via llm-stack (auto-detects diff/branch/commit/files)\n"
-            "agent: plan\n"
-            "---\n"
-            "Validate that `$ARGUMENTS` contains ONLY safe file paths, directory paths, git refs, or `llm-stack review` flags "
-            "(refuse if it contains shell operators such as `;`, `&&`, `||`, `|`, `` ` ``, `$(`, or redirections).\n"
-            "Then run `llm-stack review $ARGUMENTS` via the shell tool and present the verified findings clearly.\n"
-            "Do NOT edit any files or run git commit/push. If no concrete bugs were found, state that concisely.\n"
-        ),
-        "stack.md": (
-            "---\n"
-            "description: Show llm-stack GPU cluster status, loaded models, and live router latency stats\n"
-            "agent: plan\n"
-            "---\n"
-            "Run `llm-stack status` and `llm-stack stats` via the shell tool and summarize active GPUs, loaded models, and latency.\n"
-        ),
-    }
 
 
 def _is_cloud_model(model_id):
@@ -194,62 +77,6 @@ def _try_opencode_reload():
         return False
 
 
-def _render_opencode_skill(cfg):
-    rurl = router_url(cfg)
-    pools = cfg.get("pools", {})
-    roles = cfg.get("roles", {})
-
-    pool_lines = []
-    for pname, pinfo in pools.items():
-        targets = ", ".join(pinfo.get("targets", []))
-        strategy = pinfo.get("strategy", "least-busy")
-        pool_lines.append(f"- `{pname}` (`{strategy}` -> {targets}): {pinfo.get('description', '')}")
-
-    role_lines = []
-    for rname, rinfo in roles.items():
-        role_lines.append(
-            f"- `{rname}` (`{rinfo.get('backend', '?')}:{rinfo.get('model', '?')}`): {rinfo.get('description', '')}"
-        )
-
-    pools_section = "\n".join(pool_lines) if pool_lines else "- (none configured)"
-    roles_section = "\n".join(role_lines) if role_lines else "- (none configured)"
-
-    return (
-        "---\n"
-        "name: llm-stack\n"
-        "description: Offload parallel multi-GPU code reviews, secondary analysis, and heavy local inference to llm-stack across all active machines.\n"
-        "compatibility: opencode\n"
-        "---\n\n"
-        "# llm-stack Multi-GPU Offloading\n\n"
-        f"`llm-stack` runs a unified OpenAI + Ollama router at `{rurl}` orchestrating multiple local and remote GPUs.\n\n"
-        "## When to use this skill\n"
-        "- The user asks for a multi-model or parallel code review (`llm-stack review`).\n"
-        "- You want a second opinion or heavy analysis offloaded to a secondary GPU without competing with the active model.\n"
-        "- You need to verify which machines, models, or load-balanced pools are currently online.\n\n"
-        "## Available pools (auto load-balanced with failover)\n"
-        f"{pools_section}\n\n"
-        "## Available roles\n"
-        f"{roles_section}\n\n"
-        "## Commands\n"
-        "```bash\n"
-        "# Check router health, active GPUs, loaded models, and pools\n"
-        "llm-stack status\n\n"
-        "# Start stack if router is not running\n"
-        "llm-stack start\n\n"
-        "# Parallel multi-machine code review with severity-ranked synthesis\n"
-        "llm-stack review <file-or-dir>\n"
-        "llm-stack review --diff --focus \"bugs and concurrency\"\n\n"
-        "# Offload a focused prompt to a pool or specific role\n"
-        "llm-stack ask auto-architect \"Review this design for edge cases: ...\"\n"
-        "llm-stack ask auto-code \"Write unit tests for ...\"\n"
-        "```\n\n"
-        "## Guidelines\n"
-        "- Prefer `llm-stack review --diff` before finalizing non-trivial changes.\n"
-        "- Prefer pools (`auto-agent`, `auto-code`, `auto-fast`, `auto-architect`) over pinned remote roles so requests automatically fail over to `local` if a remote GPU is offline.\n"
-        "- For OpenCode subagents configured with `llm-stack`, you can also delegate directly to `@llm-architect`, `@llm-coder`, or `@llm-reviewer`.\n"
-    )
-
-
 def cmd_opencode_init(args):
     cfg = load_config()
     oc_dir = _default_opencode_dir(args.config_dir)
@@ -264,9 +91,7 @@ def cmd_opencode_init(args):
         sys.exit(1)
 
     def _strip_provider(val):
-        if isinstance(val, str) and val.startswith("llm-stack/"):
-            return val[len("llm-stack/"):]
-        return val
+        return val[len("llm-stack/") :] if isinstance(val, str) and val.startswith("llm-stack/") else val
 
     primary_model = _strip_provider(args.model) or _pick_first_available(
         ("auto", "auto-agent", "chat-general", "auto-code", "code-fast"), models
@@ -277,16 +102,9 @@ def cmd_opencode_init(args):
     plan_model = _strip_provider(args.plan_model) or _pick_first_available(
         ("auto-architect", "architect-14b", primary_model), models
     )
-    coder_model = _pick_first_available(
-        ("auto-code", "code-fast", primary_model), models
-    )
-    explore_model = _pick_first_available(
-        ("auto-explore", "auto-code", "auto-fast", primary_model), models
-    )
-    compaction_model = _pick_first_available(
-        ("auto-compaction", "auto-architect", "auto-agent", primary_model), models
-    )
-    # Prefer >=16k context for the interactive Review primary agent to avoid context truncation in OpenCode
+    coder_model = _pick_first_available(("auto-code", "code-fast", primary_model), models)
+    explore_model = _pick_first_available(("auto-explore", "auto-code", "auto-fast", primary_model), models)
+    compaction_model = _pick_first_available(("auto-compaction", "auto-architect", "auto-agent", primary_model), models)
     review_model = plan_model
     if models[review_model]["limit"]["context"] < 16384 and models[primary_model]["limit"]["context"] >= 16384:
         review_model = primary_model
@@ -311,15 +129,11 @@ def cmd_opencode_init(args):
 
     oc_cfg = copy.deepcopy(existing)
     oc_cfg.setdefault("$schema", "https://opencode.ai/config.json")
-
     providers = dict(oc_cfg.get("provider", {})) if isinstance(oc_cfg.get("provider"), dict) else {}
     providers["llm-stack"] = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "llm-stack (multi-GPU router)",
-        "options": {
-            "baseURL": f"{router_url(cfg)}/v1",
-            "apiKey": "local",
-        },
+        "options": {"baseURL": f"{router_url(cfg)}/v1", "apiKey": "local"},
         "models": models,
     }
     oc_cfg["provider"] = providers
@@ -335,10 +149,8 @@ def cmd_opencode_init(args):
     if args.keep_default_model:
         mode_desc = "preserved (--keep-default-model)"
     elif auto_hybrid:
-        # Hybrid mode: keep cloud primary orchestrator, offload title/summary/explore/compaction + subagents to local GPUs
         oc_cfg["small_model"] = f"llm-stack/{small_model}"
         agents_cfg = dict(oc_cfg.get("agent", {})) if isinstance(oc_cfg.get("agent"), dict) else {}
-        # Clear stale local-only overrides on plan/general when switching into hybrid mode so the cloud primary owns them
         for cloud_owned in ("plan", "general"):
             sub_existing = agents_cfg.get(cloud_owned)
             if isinstance(sub_existing, dict) and str(sub_existing.get("model", "")).startswith("llm-stack/"):
@@ -372,7 +184,6 @@ def cmd_opencode_init(args):
         if not getattr(args, "no_permissions", False):
             plan_cfg.setdefault("permission", {"edit": "deny"})
         agents_cfg["plan"] = plan_cfg
-
         for ag_id, ag_model in (
             ("explore", explore_model),
             ("general", coder_model),
@@ -382,7 +193,6 @@ def cmd_opencode_init(args):
             sub_cfg = dict(agents_cfg.get(ag_id, {})) if isinstance(agents_cfg.get(ag_id), dict) else {}
             sub_cfg["model"] = f"llm-stack/{ag_model}"
             agents_cfg[ag_id] = sub_cfg
-
         oc_cfg["agent"] = agents_cfg
         mode_desc = "local"
 
@@ -395,7 +205,6 @@ def cmd_opencode_init(args):
             permissions_status = "installed"
         elif isinstance(oc_cfg.get("permission"), dict):
             bash_p = oc_cfg["permission"].get("bash")
-            # Only migrate llm-stack-managed permission blocks; leave custom user rules untouched
             if isinstance(bash_p, dict) and "llm-stack review*" in bash_p and "llm-stack stats*" not in bash_p:
                 bash_p["llm-stack stats*"] = "allow"
                 permissions_status = "migrated"
@@ -448,14 +257,13 @@ def cmd_opencode_init(args):
     else:
         print(f"  Model mode       : {mode_desc}")
 
-    if permissions_status == "installed":
-        print("  Permissions      : safe defaults installed (edit=ask, bash=ask, git push=deny)")
-    elif permissions_status == "migrated":
-        print("  Permissions      : preserved existing rules (added 'llm-stack stats*: allow')")
-    elif permissions_status == "skipped":
-        print("  Permissions      : skipped (--no-permissions)")
-    else:
-        print("  Permissions      : preserved existing rules (use --reset-permissions to overwrite)")
+    perm_msgs = {
+        "installed": "  Permissions      : safe defaults installed (edit=ask, bash=ask, git push=deny)",
+        "migrated": "  Permissions      : preserved existing rules (added 'llm-stack stats*: allow')",
+        "skipped": "  Permissions      : skipped (--no-permissions)",
+        "preserved": "  Permissions      : preserved existing rules (use --reset-permissions to overwrite)",
+    }
+    print(perm_msgs[permissions_status])
 
     if not args.no_agents:
         os.makedirs(agents_dir, exist_ok=True)
@@ -542,4 +350,3 @@ def cmd_opencode_wrapper():
         '  command opencode "$@"\n'
         "}"
     )
-

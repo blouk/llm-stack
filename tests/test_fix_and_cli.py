@@ -516,6 +516,103 @@ class TestModelsAndOpenCode(unittest.TestCase):
             chat.cmd_warmup([])
         self.assertEqual(warmed, ["lou-deep"])
 
+    def test_cmd_model_sync_ctx_rebakes_when_num_batch_is_missing(self):
+        cfg = {
+            "backends": {"lou": {"type": "ssh", "enabled": True, "url": "http://127.0.0.1:11435"}},
+            "roles": {
+                "lou-coder": {
+                    "backend": "lou",
+                    "model": "qwen2.5-coder:7b-8k",
+                    "options": {"num_ctx": 8192, "num_batch": 128},
+                }
+            },
+        }
+        created_payloads = []
+
+        def fake_post(url, payload, timeout=5.0):
+            if url.endswith("/api/show"):
+                # Existing model only baked num_ctx 8192, missing num_batch 128!
+                return {"parameters": "num_ctx 8192\n"}, "lou", payload["name"]
+            if url.endswith("/api/create"):
+                created_payloads.append(payload)
+                return {"status": "success"}, "lou", payload["model"]
+            raise AssertionError(f"Unexpected URL {url}")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            with mock.patch.object(core, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(nodes, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(nodes, "http_post_json", side_effect=fake_post):
+                nodes.cmd_model_sync_ctx(types.SimpleNamespace(role="lou-coder", update_config=True, dry_run=False))
+        self.assertEqual(len(created_payloads), 1)
+        self.assertEqual(created_payloads[0]["parameters"], {"num_ctx": 8192, "num_batch": 128})
+
+    def test_cmd_fix_windows_oversized_file_around_cited_lines(self):
+        src_lines = [f"def helper_{i}():\n    return {i}\n" for i in range(1, 401)]
+        original = "".join(src_lines)
+        seen_prompts = []
+
+        def fake_post(url, payload, timeout=420.0):
+            user_msg = payload["messages"][1]["content"]
+            seen_prompts.append(user_msg)
+            reply = (
+                "<<<<<<< SEARCH\n"
+                "def helper_250():\n"
+                "    return 250\n"
+                "=======\n"
+                "def helper_250():\n"
+                "    return 250000\n"
+                ">>>>>>> REPLACE"
+            )
+            return {"message": {"content": reply}, "eval_count": 25, "eval_duration": 10**8}, "local", "m"
+
+        with tempfile.TemporaryDirectory() as td:
+            big_py = os.path.join(td, "huge_mod.py")
+            rep_md = os.path.join(td, "review.md")
+            with open(big_py, "w", encoding="utf-8") as f:
+                f.write(original)
+            with open(rep_md, "w", encoding="utf-8") as f:
+                f.write(
+                    f"# Review base: {td}\n# Review targets: huge_mod.py\n\n"
+                    "#### IMPORTANT\n- **huge_mod.py** (Line 500): [IMPORTANT] wrong return value in helper_250 — return 250000.\n"
+                )
+            args = types.SimpleNamespace(
+                files=[rep_md], from_file=None, instruction="", role="code-fast",
+                deep=False, ext=None, max_chars=3500, max_tokens=None,
+                dry_run=False, patch=None, yes=True, force=False, raw=False,
+            )
+            cfg = {"roles": {"code-fast": {"backend": "local", "model": "m", "options": {"num_ctx": 16384}}}}
+            with mock.patch.object(fix, "load_config", return_value=cfg), \
+                 mock.patch.object(fix, "http_is_up", return_value=True), \
+                 mock.patch.object(fix, "http_post_json", side_effect=fake_post):
+                fix.cmd_fix(args)
+
+            with open(big_py, "r", encoding="utf-8") as f:
+                updated = f.read()
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn("[OMITTED UNCHANGED LINES", seen_prompts[0])
+        self.assertLess(len(seen_prompts[0]), len(original))
+        self.assertIn("return 250000", updated)
+        self.assertIn("def helper_1():", updated)
+        self.assertIn("def helper_400():", updated)
+
+    def test_single_supervisor_ssh_default_and_log_rotation(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LLM_STACK_USE_AUTOSSH", None)
+            cmd, _, lbl = core.build_ssh_tunnel_cmd({"ssh_host": "lou", "local_port": 11435})
+            self.assertEqual(cmd[0], "ssh")
+            self.assertEqual(lbl, "SSH")
+
+        with tempfile.TemporaryDirectory() as td:
+            log_p = os.path.join(td, "router.log")
+            with open(log_p, "wb") as f:
+                f.write(b"x" * 2048)
+            self.assertTrue(core.rotate_log_if_needed(log_p, max_bytes=1024))
+            self.assertFalse(os.path.exists(log_p))
+            self.assertTrue(os.path.isfile(f"{log_p}.1"))
+
 
 if __name__ == "__main__":
     unittest.main()

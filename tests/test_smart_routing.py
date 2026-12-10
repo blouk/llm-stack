@@ -445,5 +445,127 @@ class TestOpenCodeSevenAgentIntegration(unittest.TestCase):
             self.assertNotIn("general", oc_hyb["agent"])
 
 
+class TestArchitecturalRoutingEnhancements(unittest.TestCase):
+    def setUp(self):
+        router.DEFAULT_STATE.reset()
+        self.cfg = {
+            "default_backend": "local",
+            "orchestration_mode": "parent-first",
+            "backends": {
+                "local": {"url": "http://127.0.0.1:11434", "enabled": True, "node_role": "parent", "max_concurrency": 1, "vram_constrained": True},
+                "lou": {"url": "http://127.0.0.1:11435", "enabled": True, "node_role": "child", "max_concurrency": 1, "vram_constrained": True},
+            },
+            "roles": {
+                "chat-general": {"backend": "local", "model": "qwen3:8b", "options": {"num_ctx": 16384}, "capabilities": ["tools"], "tier": "agent"},
+                "lou-coder": {"backend": "lou", "model": "qwen2.5-coder:7b-8k", "options": {"num_ctx": 8192}, "capabilities": ["tools"], "tier": "coder"},
+            },
+            "pools": {
+                "auto-code": {"strategy": "fastest", "targets": ["chat-general", "lou-coder"]},
+                "auto": {"strategy": "smart", "targets": ["chat-general", "lou-coder"]},
+            },
+        }
+
+    def test_long_response_on_fast_gpu_does_not_poison_fastest_or_smart_routing(self):
+        # local had a long 20s streaming generation, but fast TTFT (0.3s) and high throughput (~380 B/s)
+        router._record_metric("local", 200, 20.0, ttft_s=0.3, model="qwen3:8b", path="/v1/chat/completions", resp_bytes=7500)
+        # lou had a short 1.1s reply, with slower TTFT (1.0s) and small output (60 B)
+        router._record_metric("lou", 200, 1.1, ttft_s=1.0, model="qwen2.5-coder:7b-8k", path="/v1/chat/completions", resp_bytes=60)
+        router._vram_loaded["local"] = {"qwen3:8b"}
+        router._vram_loaded["lou"] = {"qwen2.5-coder:7b-8k"}
+
+        cands, _, err = router.resolve_candidates(self.cfg, "auto-code")
+        self.assertIsNone(err)
+        # Fast GPU (local) must NOT be penalized for generating a long answer on the previous turn
+        self.assertEqual(cands[0][0], "local")
+
+    def test_prefix_hash_separates_parallel_subagents_sharing_system_header(self):
+        shared_sys = "You are OpenCode assistant. " + ("Boilerplate guideline. " * 80)
+        shared_env = "<environment>\nWorking dir: /repo\n</environment>\n" + ("context " * 80)
+        main_turn1 = {
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": shared_env + "\nImplement feature X in router.py"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "edit"}}, {"type": "function", "function": {"name": "bash"}}],
+        }
+        main_turn2 = {
+            "messages": main_turn1["messages"] + [
+                {"role": "assistant", "content": "Editing..."},
+                {"role": "user", "content": "Run tests now"},
+            ],
+            "tools": main_turn1["tools"],
+        }
+        explore_subagent = {
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": shared_env + "\nSearch for usages of resolve_route"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "grep"}}],
+        }
+        h_main1 = router._extract_prefix_hash(main_turn1)
+        h_main2 = router._extract_prefix_hash(main_turn2)
+        h_explore = router._extract_prefix_hash(explore_subagent)
+        self.assertEqual(h_main1, h_main2)
+        self.assertNotEqual(h_main1, h_explore)
+
+    def test_v1_auto_promotes_installed_baked_ctx_variant(self):
+        router._record_installed_models("local", {"qwen3:8b:latest", "qwen3:8b-16k"})
+        promoted = router.maybe_promote_v1_baked_model("local", "qwen3:8b", {"num_ctx": 16384})
+        self.assertEqual(promoted, "qwen3:8b-16k")
+        # Unrecorded backend leaves tag untouched
+        untouched = router.maybe_promote_v1_baked_model("lou", "qwen3:8b", {"num_ctx": 16384})
+        self.assertEqual(untouched, "qwen3:8b")
+
+    def test_cluster_saturation_waits_briefly_for_first_free_backend(self):
+        router._acquire_backend("local")
+        router._acquire_backend("lou")
+
+        def _free_lou():
+            time.sleep(0.06)
+            router._release_backend("lou")
+
+        threading.Thread(target=_free_lou, daemon=True).start()
+        try:
+            with mock.patch.object(router, "STICKY_WAIT_SECONDS", 0.5):
+                cands, _, _, _, err = router._resolve_and_acquire_first(self.cfg, "auto-code")
+            self.assertIsNone(err)
+            self.assertEqual(cands[0][0], "lou")
+            self.assertEqual(router._in_flight.get("lou"), 1)
+        finally:
+            router._in_flight.clear()
+
+    def test_ssh_watchdog_checks_pid_before_tcp_and_resets_backoff_only_on_http_online(self):
+        binfo = {"type": "ssh", "ssh_host": "nwi", "local_port": 11436, "remote_port": 11434, "url": "http://127.0.0.1:11436", "enabled": True}
+        with mock.patch.object(router, "read_pidfile_alive", return_value=4242), \
+             mock.patch.object(router, "_tcp_port_open") as m_tcp:
+            self.assertFalse(router._ensure_ssh_tunnel("nwi", binfo))
+            # Zero noisy TCP probes when managed SSH process is already alive
+            self.assertEqual(m_tcp.call_count, 0)
+
+        router._tunnel_retry_count["nwi"] = 3
+        cfg = {"backends": {"nwi": binfo}}
+        with mock.patch.object(router, "backend_get_json", return_value=None):
+            router._poll_vram_once(cfg)
+        self.assertEqual(router._tunnel_retry_count.get("nwi"), 3)
+
+        with mock.patch.object(router, "backend_get_json", return_value={"models": []}):
+            router._poll_vram_once(cfg)
+        self.assertNotIn("nwi", router._tunnel_retry_count)
+
+    def test_router_config_hot_reload_detects_same_size_atomic_replace(self):
+        from llm_stack.core import atomic_write_text
+
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "config.json")
+            atomic_write_text(p, json.dumps({"default_backend": "a11"}))
+            with mock.patch.object(router, "CONFIG_PATH", p):
+                c1 = router.load_config()
+                self.assertEqual(c1["default_backend"], "a11")
+                # Same exact byte size replaced atomically (new inode)
+                atomic_write_text(p, json.dumps({"default_backend": "b22"}))
+                c2 = router.load_config()
+                self.assertEqual(c2["default_backend"], "b22")
+
+
 if __name__ == "__main__":
     unittest.main()

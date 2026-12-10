@@ -180,17 +180,25 @@ The router also runs a background SSH watchdog (configurable via `LLM_STACK_WATC
 ## 4. Architecture & Tests
 
 ```text
-router.py            # Multi-machine OpenAI (/v1) + Ollama (/api) HTTP router, metrics & SSH watchdog
-cli.py               # CLI entry point and argument parser
+router.py                # Daemon entrypoint & public facade for the unified HTTP router
+cli.py                   # CLI entry point and argument parser
 llm_stack/
-  core.py            # Config, HTTP helpers, port finder, PID reuse guard
-  nodes.py           # Lifecycle, auto-start, node/role/pool CRUD, model sync-ctx, stats & logs
-  autoconfig.py      # Hardware/model auto-discovery (GPU/VRAM/RAM/tools) & one-command sync
-  opencode.py        # OpenCode provider, Tab Review agent, /review & /stack commands, hybrid mode & reload
-  chat.py            # Streaming chat, warmup, benchmark, ask & delegate
-  review.py          # Chunked multi-GPU review, AST outlines, static pre-pass & ground-truth synthesis
-  fix.py             # Safe SEARCH/REPLACE fixer with syntax checks & diff preview
-tests/               # Zero-dependency stdlib unittest suite
+  core.py                # Config, atomic persistence, topology helpers & shared re-exports
+  http_client.py         # Proxy-safe loopback HTTP & socket-cancellable JSON client
+  process.py             # PID liveness, /proc reuse guard, SSH tunnel command & log rotation
+  model_catalog.py       # Unified model tags, capabilities/tiers, baked Modelfile params & routes
+  router/                # Modular HTTP router (state, 5 pool strategies, monitors, stream_relay, proxy)
+  lifecycle.py           # Parallel backend/router start/stop & orchestration mode switching
+  registry.py            # Node/role/pool CRUD & baked num_ctx/num_batch Modelfile sync
+  doctor.py              # Cluster status, live router stats, logs & interactive doctor --fix
+  probe.py               # SSH/local hardware probing & Ollama model inspection/micro-bench
+  autoconfig.py          # Zero-Swap & Multi-Model cluster planner + one-command sync
+  opencode.py            # OpenCode provider, 7-agent wiring, hybrid mode & live reload (+ opencode_templates.py)
+  chat.py                # Streaming chat, warmup, benchmark, ask & delegate
+  review/                # Modular multi-GPU review (discovery, chunking, static_check, executor, synthesis, runner)
+  patcher.py             # 3-tier SEARCH/REPLACE patch engine, syntax checks & large-file line windowing
+  fix.py                 # Safe interactive/patch fix workflow with failover & diff preview
+tests/                   # Zero-dependency stdlib unittest suite (101 tests)
 ```
 
 Run the unit test suite (zero external dependencies):

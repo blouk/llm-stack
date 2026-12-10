@@ -1,0 +1,558 @@
+"""Unified OpenAI + Ollama HTTP handler and ThreadingHTTPServer."""
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import sys
+import time
+import urllib.parse
+
+from ..core import get_node_role, get_orchestration_mode, get_parent_backend, is_enabled
+from .monitors import backend_get_json
+from .routing import maybe_promote_v1_baked_model, resolve_and_acquire_first, resolve_pool_targets
+from .state import (
+    CONNECT_TIMEOUT,
+    CORS_ALLOW_ORIGIN,
+    DEFAULT_STATE,
+    MAX_REQUEST_BODY_BYTES,
+    READ_TIMEOUT,
+    acquire_backend,
+    backend_runtime_stats,
+    inspect_request,
+    load_config,
+    make_http_connection,
+    mark_healthy,
+    mark_unhealthy,
+    record_installed_models,
+    record_metric,
+    record_prefix_affinity,
+    record_vram_warm,
+    release_backend,
+    rt_attr,
+)
+from .stream_relay import (
+    ClientWriteError,
+    client_disconnected,
+    read_framed_request_body,
+    relay_stream_with_disconnect_watch,
+    wait_upstream_or_client_disconnect,
+)
+
+ALLOWED_POST_PATHS = frozenset(
+    {
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/api/chat",
+        "/api/generate",
+        "/api/embed",
+        "/api/embeddings",
+        "/api/show",
+    }
+)
+
+
+class RouterHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    state = DEFAULT_STATE
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
+
+    def _read_request_body(self):
+        max_bytes = rt_attr("MAX_REQUEST_BODY_BYTES", MAX_REQUEST_BODY_BYTES)
+        return read_framed_request_body(self.rfile, self.headers, max_bytes)
+
+    def log_message(self, fmt, *args):
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        sys.stdout.write(f"[{ts}] {self.address_string()} {fmt % args}\n")
+        sys.stdout.flush()
+
+    def _send_cors_headers(self):
+        origin = rt_attr("CORS_ALLOW_ORIGIN", CORS_ALLOW_ORIGIN)
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+
+    def _send_json(self, code, payload, extra_headers=None):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self._send_cors_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors_headers()
+        if rt_attr("CORS_ALLOW_ORIGIN", CORS_ALLOW_ORIGIN):
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, X-Session-Id, X-Conversation-Id",
+            )
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    @classmethod
+    def _probe_backends_parallel(cls, backends, endpoints, timeout=2.5):
+        enabled_items = [
+            (bname, binfo) for bname, binfo in backends.items() if is_enabled(binfo) and binfo.get("url")
+        ]
+        results = {}
+        if not enabled_items:
+            return results
+        get_json = rt_attr("backend_get_json", backend_get_json)
+        st = cls.state
+
+        def _fetch(bname, burl):
+            out = {}
+            with st.state_lock:
+                is_offline = st.vram_online.get(bname) is False
+            eff_timeout = min(timeout, 0.6) if is_offline else timeout
+            for idx_ep, ep in enumerate(endpoints):
+                res = get_json(burl, ep, timeout=eff_timeout, quiet=True)
+                out[ep] = res
+                if ep == "/api/tags" and isinstance(res, dict) and isinstance(res.get("models"), list):
+                    names = {m.get("name") for m in res["models"] if isinstance(m, dict) and m.get("name")}
+                    record_installed_models(bname, names, state=st)
+                if idx_ep == 0 and res is None:
+                    break
+            return bname, out
+
+        with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
+            futs = [pool.submit(_fetch, bname, binfo["url"]) for bname, binfo in enabled_items]
+            for fut in as_completed(futs):
+                try:
+                    bname, data = fut.result()
+                    results[bname] = data
+                except Exception:
+                    pass
+        return results
+
+    def do_GET(self):
+        cfg = rt_attr("load_config", load_config)()
+        path = urllib.parse.urlparse(self.path).path
+        backends = cfg.get("backends", {})
+        roles = cfg.get("roles", {})
+        pools = cfg.get("pools", {})
+        st = self.state
+
+        if path in ("/", "/health"):
+            probed = self._probe_backends_parallel(backends, ("/api/tags", "/api/ps"), timeout=1.5)
+            backends_status = {}
+            for bname, binfo in backends.items():
+                enabled = is_enabled(binfo)
+                pdata = probed.get(bname, {}) if enabled else {}
+                tags, ps = pdata.get("/api/tags"), pdata.get("/api/ps")
+                in_flight, cooldown_rem, m = backend_runtime_stats(bname, state=st)
+                ema_lat, ema_ttft = m.get("ema_latency_s"), m.get("ema_ttft_s")
+                backends_status[bname] = {
+                    "type": binfo.get("type", "http"),
+                    "node_role": get_node_role(cfg, bname, binfo),
+                    "enabled": enabled,
+                    "url": binfo.get("url", ""),
+                    "description": binfo.get("description", ""),
+                    "online": tags is not None,
+                    "in_flight": in_flight,
+                    "cooldown_remaining": cooldown_rem,
+                    "requests": m.get("requests", 0),
+                    "errors": m.get("errors", 0),
+                    "ema_latency_s": round(ema_lat, 3) if ema_lat is not None else None,
+                    "ema_ttft_s": round(ema_ttft, 3) if ema_ttft is not None else None,
+                    "models_count": len(tags.get("models", [])) if tags else 0,
+                    "loaded_models": [mm.get("name") for mm in (ps or {}).get("models", [])],
+                }
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "uptime_s": round(time.time() - st.started_at, 1),
+                    "parent_backend": get_parent_backend(cfg),
+                    "orchestration_mode": get_orchestration_mode(cfg),
+                    "backends": backends_status,
+                    "roles": roles,
+                    "pools": pools,
+                },
+            )
+            return
+
+        if path == "/stats":
+            stats_backends = {}
+            for bname, binfo in backends.items():
+                in_flight, cooldown_rem, m = backend_runtime_stats(bname, state=st)
+                ema_lat, ema_ttft, ema_bps = m.get("ema_latency_s"), m.get("ema_ttft_s"), m.get("ema_stream_bps")
+                with st.state_lock:
+                    warm_models = sorted(st.vram_loaded.get(bname) or set())
+                stats_backends[bname] = {
+                    "enabled": is_enabled(binfo),
+                    "type": binfo.get("type", "http"),
+                    "node_role": get_node_role(cfg, bname, binfo),
+                    "in_flight": in_flight,
+                    "max_concurrency": int(binfo.get("max_concurrency", 1)),
+                    "cooldown_remaining": cooldown_rem,
+                    "requests": m.get("requests", 0),
+                    "errors": m.get("errors", 0),
+                    "ema_latency_s": round(ema_lat, 3) if ema_lat is not None else None,
+                    "ema_ttft_s": round(ema_ttft, 3) if ema_ttft is not None else None,
+                    "ema_stream_bps": round(ema_bps, 1) if ema_bps is not None else None,
+                    "loaded_models": warm_models,
+                    "last_status": m.get("last_status"),
+                    "last_model": m.get("last_model"),
+                    "last_ts": m.get("last_ts"),
+                }
+            with st.state_lock:
+                recent = list(st.recent_requests)
+                aff_n = len(st.prefix_affinity)
+            self._send_json(
+                200,
+                {
+                    "uptime_s": round(time.time() - st.started_at, 1),
+                    "parent_backend": get_parent_backend(cfg),
+                    "orchestration_mode": get_orchestration_mode(cfg),
+                    "affinity_sessions": aff_n,
+                    "backends": stats_backends,
+                    "recent": recent,
+                },
+            )
+            return
+
+        if path in ("/v1/models", "/api/tags"):
+            probed = self._probe_backends_parallel(backends, ("/api/tags",), timeout=2.5)
+            if path == "/v1/models":
+                now = int(time.time())
+                items = []
+                for pname, pinfo in pools.items():
+                    resolved, _ = resolve_pool_targets(cfg, pinfo)
+                    if resolved:
+                        strategy = pinfo.get("strategy", "least-busy")
+                        targets = ",".join(pinfo.get("targets", []))
+                        items.append({"id": pname, "object": "model", "created": now, "owned_by": f"pool:{strategy}:{targets}"})
+                for rname, role in roles.items():
+                    rb, rm = role.get("backend"), role.get("model")
+                    if rb and rm and backends.get(rb) and is_enabled(backends[rb]):
+                        items.append({"id": rname, "object": "model", "created": now, "owned_by": f"{rb}:{rm}"})
+                for bname, binfo in backends.items():
+                    if is_enabled(binfo):
+                        for m in (probed.get(bname, {}).get("/api/tags") or {}).get("models", []):
+                            items.append({"id": f"{bname}/{m['name']}", "object": "model", "created": now, "owned_by": bname})
+                self._send_json(200, {"object": "list", "data": items})
+                return
+
+            models = []
+            for pname, pinfo in pools.items():
+                resolved, _ = resolve_pool_targets(cfg, pinfo)
+                if resolved:
+                    models.append(
+                        {
+                            "name": pname,
+                            "model": pname,
+                            "details": {"family": "pool", "strategy": pinfo.get("strategy", "least-busy"), "targets": pinfo.get("targets", [])},
+                        }
+                    )
+            for rname, role in roles.items():
+                rb, rm = role.get("backend"), role.get("model")
+                if rb and rm and backends.get(rb) and is_enabled(backends[rb]):
+                    models.append({"name": rname, "model": rname, "details": {"family": rb, "target_model": rm}})
+            for bname, binfo in backends.items():
+                if is_enabled(binfo):
+                    for m in (probed.get(bname, {}).get("/api/tags") or {}).get("models", []):
+                        entry = dict(m)
+                        entry["name"] = entry["model"] = f"{bname}/{m['name']}"
+                        models.append(entry)
+            self._send_json(200, {"models": models})
+            return
+
+        if path == "/api/ps":
+            loaded = []
+            probed = self._probe_backends_parallel(backends, ("/api/ps",), timeout=2.5)
+            for bname, binfo in backends.items():
+                if is_enabled(binfo):
+                    for m in (probed.get(bname, {}).get("/api/ps") or {}).get("models", []):
+                        entry = dict(m)
+                        entry["backend"] = bname
+                        entry["name"] = f"{bname}/{m['name']}"
+                        loaded.append(entry)
+            self._send_json(200, {"models": loaded})
+            return
+
+        if path == "/api/version":
+            get_json = rt_attr("backend_get_json", backend_get_json)
+            with st.state_lock:
+                online_snap = dict(st.vram_online)
+            parent_b = get_parent_backend(cfg)
+            ordered_b = sorted(
+                backends.items(),
+                key=lambda item: (0 if online_snap.get(item[0]) is not False else 1, 0 if item[0] == parent_b else 1),
+            )
+            for bname, binfo in ordered_b:
+                if is_enabled(binfo) and binfo.get("url"):
+                    eff_to = 0.6 if online_snap.get(bname) is False else 2.0
+                    v = get_json(binfo["url"], "/api/version", timeout=eff_to, quiet=True)
+                    if v:
+                        self._send_json(200, v)
+                        return
+            self._send_json(200, {"version": "llm-stack-router"})
+            return
+
+        self._send_json(404, {"error": f"Unknown GET endpoint: {path}"})
+
+    def do_POST(self):
+        cfg = rt_attr("load_config", load_config)()
+        st = self.state
+        path = urllib.parse.urlparse(self.path).path
+        if path not in ALLOWED_POST_PATHS:
+            self.close_connection = True
+            self._send_json(403, {"error": f"Unsupported POST endpoint: {path}"})
+            return
+
+        try:
+            raw_body = self._read_request_body()
+        except ValueError as exc:
+            self.close_connection = True
+            self._send_json(400, {"error": f"Invalid request body framing: {exc}"})
+            return
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
+            return
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "JSON request body must be an object"})
+            return
+
+        model_key = "name" if path == "/api/show" and "name" in body else "model"
+        requested_model = body.get(model_key, "")
+        if not isinstance(requested_model, str) or not requested_model.strip():
+            self._send_json(400, {"error": f"Missing '{model_key}' field"})
+            return
+        requested_model = requested_model.strip()
+
+        req_info = inspect_request(body, self.headers) if path in (
+            "/v1/chat/completions", "/v1/completions", "/api/chat", "/api/generate"
+        ) else {}
+
+        candidates, pool_name, reasons, sticky_waited, err = resolve_and_acquire_first(
+            cfg, requested_model, req_info=req_info, state=st
+        )
+        if err or not candidates:
+            self._send_json(503, {"error": err or "Backend unavailable", "model": requested_model})
+            return
+
+        conn_fn = rt_attr("_make_http_connection", make_http_connection)
+        attempts = []
+        headers_sent = False
+        first_slot_held = True
+
+        try:
+            for idx, (bname, burl, base_real_model, default_opts) in enumerate(candidates):
+                is_last = idx == len(candidates) - 1
+                if idx > 0 and not is_last:
+                    with st.state_lock:
+                        now_m = time.monotonic()
+                        later_healthy = any(
+                            st.unhealthy_until.get(c[0], 0.0) <= now_m for c in candidates[idx + 1 :]
+                        )
+                        if st.unhealthy_until.get(bname, 0.0) > now_m and later_healthy:
+                            continue
+
+                route_reason = reasons.get((bname, base_real_model), "direct")
+                if sticky_waited and idx == 0 and "kv-hit" in route_reason:
+                    route_reason += "+waited"
+                if idx > 0:
+                    route_reason += f"+retry{idx}"
+
+                real_model = (
+                    maybe_promote_v1_baked_model(bname, base_real_model, default_opts, state=st)
+                    if path.startswith("/v1/")
+                    else base_real_model
+                )
+                cand_body = dict(body)
+                cand_body[model_key] = real_model
+                if path.startswith("/api/") and default_opts:
+                    opts = dict(default_opts)
+                    if isinstance(body.get("options"), dict):
+                        opts.update(body["options"])
+                    cand_body["options"] = opts
+
+                forwarded_bytes = json.dumps(cand_body, ensure_ascii=False).encode("utf-8")
+                conn = conn_fn(burl, timeout=CONNECT_TIMEOUT)
+                if idx == 0:
+                    first_slot_held = False
+                else:
+                    acquire_backend(bname, state=st)
+                t_req = time.monotonic()
+
+                try:
+                    headers = {"Content-Type": "application/json", "Content-Length": str(len(forwarded_bytes))}
+                    if "Authorization" in self.headers:
+                        headers["Authorization"] = self.headers["Authorization"]
+
+                    conn.connect()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(READ_TIMEOUT)
+                    conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
+                    if not wait_upstream_or_client_disconnect(self.connection, conn.sock, READ_TIMEOUT):
+                        self.close_connection = True
+                        self.log_message(
+                            "client disconnected during %s -> %s:%s (aborted after %.2fs)",
+                            path, bname, real_model, time.monotonic() - t_req,
+                        )
+                        return
+                    resp = conn.getresponse()
+                    ttft_s = time.monotonic() - t_req
+
+                    if pool_name and not is_last and resp.status in (404, 500, 502, 503, 504):
+                        resp.read()
+                        if resp.status >= 500:
+                            mark_unhealthy(bname, state=st)
+                        record_metric(
+                            bname, resp.status, time.monotonic() - t_req, ttft_s=ttft_s,
+                            model=real_model, path=path, requested=requested_model, pool=pool_name,
+                            reason=route_reason, state=st,
+                        )
+                        attempts.append(f"{bname} ({burl}): HTTP {resp.status}")
+                        self.log_message("Pool '%s' failover: %s returned HTTP %s, trying next candidate", pool_name, bname, resp.status)
+                        continue
+
+                    if resp.status >= 500:
+                        mark_unhealthy(bname, state=st)
+                    else:
+                        mark_healthy(bname, state=st)
+
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
+                    self._send_cors_headers()
+                    self.send_header("X-LLM-Backend", bname)
+                    self.send_header("X-LLM-Model", real_model)
+                    self.send_header("X-LLM-Route-Reason", route_reason)
+                    if pool_name:
+                        self.send_header("X-LLM-Pool", pool_name)
+
+                    forwarded_bytes_out = [0]
+
+                    def _end_client_headers():
+                        try:
+                            self.end_headers()
+                        except (BrokenPipeError, ConnectionResetError) as cw_exc:
+                            raise ClientWriteError() from cw_exc
+
+                    def _write_client(data_bytes, count_len=None):
+                        try:
+                            self.wfile.write(data_bytes)
+                            self.wfile.flush()
+                            forwarded_bytes_out[0] += len(data_bytes) if count_len is None else count_len
+                        except (BrokenPipeError, ConnectionResetError) as cw_exc:
+                            raise ClientWriteError() from cw_exc
+
+                    resp_len = resp.getheader("Content-Length")
+                    if resp_len is not None:
+                        try:
+                            expected_len = int(resp_len.strip())
+                        except ValueError:
+                            expected_len = None
+                        self.send_header("Content-Length", resp_len)
+                        _end_client_headers()
+                        headers_sent = True
+                        while True:
+                            chunk = resp.read(8192)
+                            if not chunk:
+                                break
+                            _write_client(chunk)
+                        if expected_len is not None and forwarded_bytes_out[0] < expected_len:
+                            raise http.client.IncompleteRead(b"", expected_len - forwarded_bytes_out[0])
+                    elif self.request_version == "HTTP/1.0":
+                        self.close_connection = True
+                        _end_client_headers()
+                        headers_sent = True
+                        if not relay_stream_with_disconnect_watch(resp, conn.sock, self.connection, _write_client):
+                            return
+                    else:
+                        self.send_header("Transfer-Encoding", "chunked")
+                        _end_client_headers()
+                        headers_sent = True
+                        if not relay_stream_with_disconnect_watch(
+                            resp,
+                            conn.sock,
+                            self.connection,
+                            lambda c: _write_client(f"{len(c):x}\r\n".encode("ascii") + c + b"\r\n", count_len=len(c)),
+                        ):
+                            self.close_connection = True
+                            return
+                        _write_client(b"0\r\n\r\n", count_len=0)
+
+                    total_s = time.monotonic() - t_req
+                    if resp.status < 400:
+                        binfo = (cfg.get("backends") or {}).get(bname) or {}
+                        record_vram_warm(
+                            bname, real_model,
+                            vram_constrained=binfo.get("vram_constrained", True) is not False,
+                            state=st,
+                        )
+                        if pool_name and req_info.get("prefix_hash"):
+                            record_prefix_affinity(req_info["prefix_hash"], bname, base_real_model, state=st)
+                    record_metric(
+                        bname, resp.status, total_s, ttft_s=ttft_s, model=real_model,
+                        path=path, requested=requested_model, pool=pool_name,
+                        reason=route_reason, resp_bytes=forwarded_bytes_out[0], state=st,
+                    )
+                    pool_tag = f" [pool:{pool_name}]" if pool_name else ""
+                    self.log_message(
+                        "route %s model=%s%s -> %s:%s HTTP %d (reason=%s, ttft=%.2fs, total=%.2fs)",
+                        path, requested_model, pool_tag, bname, real_model, resp.status, route_reason, ttft_s, total_s,
+                    )
+                    return
+                except ClientWriteError:
+                    self.close_connection = True
+                    return
+                except Exception as exc:
+                    mark_unhealthy(bname, state=st)
+                    record_metric(
+                        bname, 502, time.monotonic() - t_req, model=real_model,
+                        path=path, requested=requested_model, pool=pool_name, reason=route_reason, state=st,
+                    )
+                    if headers_sent:
+                        self.close_connection = True
+                        self.log_message(
+                            "Upstream '%s' dropped mid-stream during %s (%s); marked unhealthy for next requests",
+                            bname, path, exc,
+                        )
+                        return
+                    attempts.append(f"{bname} ({burl}): {exc}")
+                    if pool_name and not is_last:
+                        self.log_message("Pool '%s' failover: %s failed (%s), trying next candidate", pool_name, bname, exc)
+                        continue
+                    try:
+                        self._send_json(
+                            502,
+                            {
+                                "error": (
+                                    f"All candidates failed for pool '{pool_name}': {'; '.join(attempts)}"
+                                    if pool_name
+                                    else f"Backend '{bname}' ({burl}) unreachable: {exc}"
+                                ),
+                                "backend": bname,
+                                "model": real_model,
+                                "pool": pool_name,
+                            },
+                        )
+                    except Exception:
+                        pass
+                    return
+                finally:
+                    release_backend(bname, state=st)
+                    conn.close()
+        finally:
+            if first_slot_held:
+                release_backend(candidates[0][0], state=st)
+
+
+class RouterServer(ThreadingHTTPServer):
+    daemon_threads = True

@@ -1,0 +1,357 @@
+"""Cluster observability, runtime stats, log viewer, and interactive Ollama engine doctor."""
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import glob
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+from .core import (
+    LOG_DIR,
+    get_node_role,
+    get_orchestration_mode,
+    get_parent_backend,
+    http_get_json,
+    http_is_up,
+    http_post_json,
+    is_enabled,
+    load_config,
+    router_is_up,
+    router_url,
+)
+from .lifecycle import _nodes_attr, ordered_backends_parent_first
+from .model_catalog import options_match_baked, parse_baked_params
+from .registry import count_enabled_pool_targets
+
+
+def cmd_status():
+    cfg = _nodes_attr("load_config", load_config)()
+    rurl = router_url(cfg)
+    r_up = _nodes_attr("router_is_up", router_is_up)(rurl)
+    parent_b = get_parent_backend(cfg)
+    orch_mode = get_orchestration_mode(cfg)
+
+    print("=== LLM STACK STATUS ===")
+    print(f"Router API ({rurl}) : {'UP' if r_up else 'DOWN'}")
+    print(f"Topology             : parent={parent_b} | mode={orch_mode}\n")
+
+    ordered_nodes = ordered_backends_parent_first(cfg)
+    child_names = [n for n, _, r in ordered_nodes if r == "child"]
+
+    enabled_nodes = [(n, b) for n, b, _ in ordered_nodes if is_enabled(b) and b.get("url")]
+    probed = {}
+    if enabled_nodes:
+        get_fn = _nodes_attr("http_get_json", http_get_json)
+
+        def _probe_status(bname, burl):
+            tags = get_fn(f"{burl}/api/tags")
+            ps = get_fn(f"{burl}/api/ps") if tags is not None else None
+            return bname, tags, ps
+
+        with ThreadPoolExecutor(max_workers=len(enabled_nodes)) as pool:
+            futs = [pool.submit(_probe_status, n, b["url"].rstrip("/")) for n, b in enabled_nodes]
+            for fut in as_completed(futs):
+                try:
+                    bn, tags, ps = fut.result()
+                    probed[bn] = (tags, ps)
+                except Exception:
+                    pass
+
+    for name, binfo, nrole in ordered_nodes:
+        enabled = is_enabled(binfo)
+        btype = binfo.get("type", "http")
+        url = binfo.get("url", "-")
+        desc = binfo.get("description", "")
+        prefix = "" if nrole == "parent" else ("└── " if name == child_names[-1] else "├── ")
+
+        if not enabled:
+            print(f"{prefix}--- {name} [{nrole} | {btype} | DISABLED] ({url}) ---")
+            if desc:
+                print(f"  Info : {desc}")
+            print("  (disabled)")
+            continue
+
+        tags, ps = probed.get(name, (None, None))
+        print(f"{prefix}--- {name} [{nrole} | {btype} | {'UP' if tags is not None else 'DOWN'}] ({url}) ---")
+        if desc:
+            print(f"  Info : {desc}")
+        if tags is None:
+            print("  (offline)")
+            continue
+        names = [m["name"] for m in tags.get("models", [])]
+        print(f"  Installed models ({len(names)}) : {', '.join(names) if names else 'none'}")
+        loaded = (ps or {}).get("models", [])
+        if loaded:
+            for m in loaded:
+                size_gb = m.get("size", 0) / (1024**3)
+                vram_gb = m.get("size_vram", 0) / (1024**3)
+                pct = (vram_gb / size_gb * 100) if size_gb > 0 else 0
+                print(f"  Loaded in memory  : {m['name']} ({size_gb:.1f} GB total, {vram_gb:.1f} GB VRAM = {pct:.0f}% GPU)")
+        else:
+            print("  Loaded in memory  : none (cold)")
+
+    print(f"\n--- Available roles on {rurl} ---")
+    backends = cfg.get("backends", {})
+    for rname, rinfo in cfg.get("roles", {}).items():
+        bname = rinfo.get("backend", "?")
+        flag = "" if (bname in backends and is_enabled(backends[bname])) else " [BACKEND DISABLED]"
+        ctx = rinfo.get("options", {}).get("num_ctx", "-")
+        print(f"  {rname:15s} -> {bname:10s} : {rinfo.get('model', '?')} (ctx={ctx}){flag}")
+
+    pools = cfg.get("pools", {})
+    if pools:
+        print(f"\n--- Load-balanced pools on {rurl} ---")
+        for pname, pinfo in pools.items():
+            strategy = pinfo.get("strategy", "least-busy")
+            targets = pinfo.get("targets", [])
+            active = count_enabled_pool_targets(cfg, pinfo)
+            flag = "" if active > 0 else " [NO ENABLED TARGETS]"
+            print(f"  {pname:15s} [{strategy:11s}] -> {', '.join(targets)} ({active}/{len(targets)} enabled){flag}")
+
+
+def _probe_ollama_env(binfo):
+    """Best-effort inspection of Ollama engine env flags on local or SSH nodes."""
+    btype = binfo.get("type", "http")
+    probe_sh = (
+        'pid=$(pgrep -f "ollama serve" 2>/dev/null | head -n1); '
+        '[ -z "$pid" ] && pid=$(pgrep -x ollama 2>/dev/null | head -n1); '
+        'if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then '
+        '  tr "\\0" "\\n" < "/proc/$pid/environ" | grep -E "^OLLAMA_"; '
+        'elif command -v systemctl >/dev/null 2>&1; then '
+        '  systemctl show ollama -p Environment 2>/dev/null; '
+        'fi'
+    )
+    if btype == "local":
+        cmd = ["sh", "-c", probe_sh]
+    elif btype == "ssh" and binfo.get("ssh_host"):
+        ssh_host = binfo["ssh_host"]
+        if ssh_host.startswith("-"):
+            return None
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
+        if binfo.get("ssh_port"):
+            cmd += ["-p", str(int(binfo["ssh_port"]))]
+        cmd += ["--", ssh_host, probe_sh]
+    else:
+        return None
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        if proc.returncode != 0:
+            return {}
+        env_map = {}
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("Environment="):
+                raw_env = line[len("Environment=") :]
+                try:
+                    tokens = shlex.split(raw_env)
+                except ValueError:
+                    tokens = raw_env.split()
+                for tok in tokens:
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        if k.startswith("OLLAMA_"):
+                            env_map[k] = v.strip('"')
+            elif "=" in line:
+                k, v = line.split("=", 1)
+                if k.startswith("OLLAMA_"):
+                    env_map[k] = v.strip()
+        return env_map
+    except Exception:
+        return None
+
+
+def cmd_doctor(fix=False):
+    """Audit Ollama engine settings, baked `/v1` Modelfile parameters (`num_ctx`, `num_batch`), and topology."""
+    cfg = _nodes_attr("load_config", load_config)()
+    get_fn = _nodes_attr("http_get_json", http_get_json)
+    is_up_fn = _nodes_attr("http_is_up", http_is_up)
+    post_fn = _nodes_attr("http_post_json", http_post_json)
+    rurl = router_url(cfg)
+    print("=== LLM-STACK CLUSTER DOCTOR ===\n")
+
+    stats = get_fn(f"{rurl}/stats", timeout=2.5)
+    if stats:
+        print(f"[OK]   Router {rurl} is UP (uptime {int(stats.get('uptime_s', 0))}s, affinity sessions: {stats.get('affinity_sessions', 0)})")
+    elif is_up_fn(f"{rurl}/health"):
+        print(f"[WARN] Router {rurl} is UP on an older build without /stats — run 'llm-stack restart'")
+    else:
+        print(f"[WARN] Router {rurl} is DOWN — run 'llm-stack start'")
+
+    print("\n--- Node Engine Audit (Flash Attention, KV Cache q8_0, Keep-Alive) ---")
+    needs_systemd_tip = []
+    offline_backends = set()
+    for bname, binfo in cfg.get("backends", {}).items():
+        if not is_enabled(binfo):
+            print(f"  [skip] {bname:12s} disabled")
+            continue
+        if not is_up_fn(f"{binfo['url']}/api/version"):
+            offline_backends.add(bname)
+            print(f"  [ERR]  {bname:12s} offline ({binfo['url']})")
+            continue
+        env_map = _probe_ollama_env(binfo)
+        if env_map is None:
+            print(f"  [INFO] {bname:12s} online (env inspection unavailable for {binfo.get('type')})")
+            continue
+        fa = env_map.get("OLLAMA_FLASH_ATTENTION", "(unset)")
+        kv = env_map.get("OLLAMA_KV_CACHE_TYPE", "(unset)")
+        ka = env_map.get("OLLAMA_KEEP_ALIVE", "(unset)")
+        ml = env_map.get("OLLAMA_MAX_LOADED_MODELS", "(unset)")
+        issues = []
+        if fa not in ("1", "true", "TRUE"):
+            issues.append("OLLAMA_FLASH_ATTENTION=1")
+        if kv not in ("q8_0", "q4_0"):
+            issues.append("OLLAMA_KV_CACHE_TYPE=q8_0")
+        if ka == "(unset)":
+            issues.append("OLLAMA_KEEP_ALIVE=30m")
+        print(f"  {'[OK]  ' if not issues else '[WARN]'} {bname:12s} FA={fa} | KV={kv} | KEEP_ALIVE={ka} | MAX_MODELS={ml}")
+        if issues:
+            print(f"         Missing optimizations: {', '.join(issues)}")
+            if binfo.get("type") == "ssh":
+                needs_systemd_tip.append((bname, binfo))
+            elif binfo.get("type") == "local":
+                print("         Tip: restart local Ollama via 'llm-stack restart' (or add a systemd drop-in if managed by systemd).")
+
+    if needs_systemd_tip:
+        if fix:
+            print("\n--- Applying Ollama systemd drop-ins via interactive SSH ---")
+            for bname, binfo in needs_systemd_tip:
+                shost = binfo.get("ssh_host", bname)
+                if shost.startswith("-"):
+                    print(f"[{bname}] SKIPPED: invalid ssh_host '{shost}'.")
+                    continue
+                max_models = 1 if binfo.get("vram_constrained", True) is not False else max(2, int(binfo.get("max_concurrency", 2)))
+                dropin_script = (
+                    "sudo mkdir -p /etc/systemd/system/ollama.service.d && "
+                    "printf '[Service]\\nEnvironment=OLLAMA_FLASH_ATTENTION=1\\n"
+                    "Environment=OLLAMA_KV_CACHE_TYPE=q8_0\\n"
+                    "Environment=OLLAMA_KEEP_ALIVE=30m\\n"
+                    f"Environment=OLLAMA_MAX_LOADED_MODELS={max_models}\\n' "
+                    "| sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf >/dev/null && "
+                    "sudo systemctl daemon-reload && sudo systemctl restart ollama"
+                )
+                cmd = ["ssh", "-t"]
+                if binfo.get("ssh_port"):
+                    cmd += ["-p", str(int(binfo["ssh_port"]))]
+                cmd += ["--", shost, dropin_script]
+                print(f"\n[{bname}] Configuring {shost} (you may be prompted for sudo password)...")
+                proc = subprocess.run(cmd)
+                print(f"[{bname}] {'OK — systemd drop-in applied and Ollama restarted.' if proc.returncode == 0 else f'FAILED (exit {proc.returncode}).'}")
+        else:
+            print("\n  Tip: run 'llm-stack doctor --fix' to apply the systemd drop-in automatically over SSH.")
+
+    print("\n--- Role Baked Options Audit (/v1 OpenCode Safety) ---")
+    unbaked = 0
+    for rname, rinfo in cfg.get("roles", {}).items():
+        bname, model_name = rinfo.get("backend"), rinfo.get("model")
+        binfo = cfg.get("backends", {}).get(bname) if bname else None
+        if not binfo or not model_name or not is_enabled(binfo):
+            continue
+        opts = rinfo.get("options") or {}
+        if not opts.get("num_ctx"):
+            continue
+        if bname in offline_backends:
+            print(f"  [skip] {rname:16s} ({bname} offline)")
+            continue
+        try:
+            show, _, _ = post_fn(f"{binfo['url'].rstrip('/')}/api/show", {"name": model_name}, timeout=3.0)
+            baked_map = parse_baked_params(show)
+        except Exception as exc:
+            if getattr(exc, "code", None) == 404:
+                print(f"  [WARN] {rname:16s} {bname}:{model_name} (model not installed on {bname})")
+            else:
+                print(f"  [skip] {rname:16s} ({bname} unreachable)")
+            continue
+        if options_match_baked(opts, show):
+            print(f"  [OK]   {rname:16s} {bname}:{model_name} (baked={baked_map})")
+        else:
+            unbaked += 1
+            print(f"  [WARN] {rname:16s} {bname}:{model_name} (baked={baked_map or 'default'}, expected={opts})")
+    if unbaked:
+        print(f"  Tip: run 'llm-stack model sync-ctx --update-config' to bake {unbaked} role(s).")
+
+    parent_b = get_parent_backend(cfg)
+    orch_mode = get_orchestration_mode(cfg)
+    child_nodes = [n for n, b in cfg.get("backends", {}).items() if get_node_role(cfg, n, b) == "child" and is_enabled(b)]
+    online_children = [n for n in child_nodes if n not in offline_backends]
+    print("\n--- Topology & Smart Stacking Pools ---")
+    print(f"  [OK]   Parent orchestrator: {parent_b} | mode={orch_mode} | active children: {len(online_children)}/{len(child_nodes)}")
+    pools = cfg.get("pools", {})
+    if "auto" in pools and pools["auto"].get("strategy") == "smart":
+        print(f"  [OK]   Meta-pool 'auto' [smart] -> {', '.join(pools['auto'].get('targets', []))}")
+    else:
+        print("  [WARN] Meta-pool 'auto' [smart] not configured — run 'llm-stack sync --auto' to enable Zero-Swap smart routing.")
+
+
+def cmd_stats(args):
+    cfg = _nodes_attr("load_config", load_config)()
+    rurl = router_url(cfg)
+    data = _nodes_attr("http_get_json", http_get_json)(f"{rurl}/stats", timeout=3.0)
+    if not data:
+        print(f"Error: router stats unavailable at {rurl}/stats (is the latest router running? Try 'llm-stack restart').")
+        sys.exit(1)
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+
+    uptime_s = int(data.get("uptime_s", 0))
+    hrs, rem = divmod(uptime_s, 3600)
+    mins, secs = divmod(rem, 60)
+    parent_b = data.get("parent_backend") or get_parent_backend(cfg)
+    orch_mode = data.get("orchestration_mode") or get_orchestration_mode(cfg)
+    print(
+        f"=== LLM STACK ROUTER STATS (uptime {hrs:02d}:{mins:02d}:{secs:02d} | "
+        f"mode: {orch_mode} | KV sessions: {data.get('affinity_sessions', 0)}) ==="
+    )
+    print(f"Router API : {rurl} (parent: {parent_b})\n")
+    print("--- Backends ---")
+    print(f"  {'NODE':12s} {'ROLE':6s} {'STATE':9s} {'SLOT':>5s} {'REQS':>5s} {'ERRS':>4s} {'TTFT':>7s} {'LAT':>7s}  WARM VRAM")
+    backends_data = data.get("backends") or {}
+    sorted_items = sorted(
+        backends_data.items(),
+        key=lambda item: (0 if (item[1].get("node_role") or get_node_role(cfg, item[0])) == "parent" else 1),
+    )
+    for bname, info in sorted_items:
+        nrole = info.get("node_role") or get_node_role(cfg, bname)
+        cd = info.get("cooldown_remaining") or 0
+        state = f"CD({cd}s)" if cd > 0 else ("ON" if info.get("enabled", True) else "OFF")
+        ttft = f"{info['ema_ttft_s']:.2f}s" if info.get("ema_ttft_s") is not None else "-"
+        lat = f"{info['ema_latency_s']:.2f}s" if info.get("ema_latency_s") is not None else "-"
+        slot = f"{info.get('in_flight', 0)}/{info.get('max_concurrency', 1)}"
+        warm_s = ", ".join(info.get("loaded_models") or []) or (info.get("last_model") or "-")
+        print(f"  {bname:12s} {nrole:6s} {state:9s} {slot:>5s} {info.get('requests', 0):5d} {info.get('errors', 0):4d} {ttft:>7s} {lat:>7s}  {warm_s}")
+
+    recent = data.get("recent") or []
+    limit = max(1, args.limit)
+    if recent:
+        print(f"\n--- Last {min(limit, len(recent))} routed request(s) ---")
+        for rec in recent[-limit:]:
+            pool_s = f" [{rec['pool']}]" if rec.get("pool") else ""
+            ttft_s = f"ttft={rec['ttft_s']:.2f}s " if rec.get("ttft_s") is not None else ""
+            lat_s = f"{rec['latency_s']:.2f}s" if rec.get("latency_s") is not None else "-"
+            reason_s = f" ({rec['reason']})" if rec.get("reason") else ""
+            print(
+                f"  [{rec.get('ts', '-')}] {rec.get('path', '-'):20s} "
+                f"{rec.get('requested', '-')}{pool_s} -> {rec.get('backend', '-')}:{rec.get('model', '-')} "
+                f"HTTP {rec.get('status', '-')} [{ttft_s}total={lat_s}]{reason_s}"
+            )
+    else:
+        print("\n--- Recent requests: none yet ---")
+
+
+def cmd_logs():
+    files = sorted(glob.glob(os.path.join(LOG_DIR, "*.log")))
+    if not files:
+        print("No log files found.")
+        return
+    for fpath in files:
+        print(f"=== {os.path.basename(fpath)} ===")
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="replace") as lf:
+                for line in deque(lf, maxlen=20):
+                    sys.stdout.write(line)
+        except Exception as exc:
+            print(f"(read error: {exc})")
+        print()

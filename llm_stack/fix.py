@@ -1,12 +1,8 @@
-"""Safe SEARCH/REPLACE fix workflow with syntax verification and unified diff preview."""
+"""Safe SEARCH/REPLACE fix workflow orchestrator with failover, large-file windowing, and diff preview."""
 
-import ast
 import difflib
-import json
 import os
 import re
-import shutil
-import subprocess
 import sys
 import time
 
@@ -22,344 +18,24 @@ from .core import (
     router_url,
 )
 from .nodes import ensure_router_running
+from .patcher import (
+    FENCED_CODE_RE,
+    SEARCH_REPLACE_RE,
+    apply_search_replace_blocks as _apply_search_replace_blocks,
+    build_windowed_file_excerpt as _build_windowed_file_excerpt,
+    check_syntax as _check_syntax,
+    extract_file_guidance as _extract_file_guidance,
+    extract_full_file_fallback as _extract_full_file_fallback,
+    match_and_replace_lines as _match_and_replace_lines,
+    parse_review_report as _parse_review_report,
+    parse_search_replace_blocks as _parse_search_replace_blocks,
+    print_colored_diff as _print_colored_diff,
+)
 from .review import _discover_reviewers, _iter_directory_files
-
-# --- SAFE SEARCH/REPLACE FIX WORKFLOW ---
-
-SEARCH_REPLACE_RE = re.compile(
-    r"<{4,}[ \t]*(?:SEARCH|ORIGINAL)[ \t]*\r?\n(.*?)\r?\n={4,}[ \t]*\r?\n(.*?)(?:\r?\n)?>{4,}[ \t]*(?:REPLACE|UPDATED)",
-    re.DOTALL | re.IGNORECASE,
-)
-
-FENCED_CODE_RE = re.compile(r"```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
-
-
-def _parse_search_replace_blocks(text):
-    return [(m.group(1), m.group(2)) for m in SEARCH_REPLACE_RE.finditer(text)]
-
-
-def _extract_full_file_fallback(raw_reply, original):
-    """If the model returned a full rewritten file in a fenced code block, safely extract it."""
-    matches = [m.group(1) for m in FENCED_CODE_RE.finditer(raw_reply)]
-    if not matches:
-        return None
-    candidate = max(matches, key=len)
-    orig_lines = len(original.splitlines())
-    cand_lines = len(candidate.splitlines())
-    # Guard against replacing a whole file with a tiny snippet
-    if orig_lines >= 20 and cand_lines < int(orig_lines * 0.6):
-        return None
-    if original.endswith("\n") and not candidate.endswith("\n"):
-        candidate += "\n"
-    return candidate
-
-
-def _leading_indent(line):
-    return line[: len(line) - len(line.lstrip(" \t"))]
-
-
-def _match_and_replace_lines(original, search, replace):
-    # Tier 1: exact substring match (refuse ambiguous multiple matches)
-    count = original.count(search)
-    if count > 1:
-        return None, count
-    if count == 1:
-        if replace == "":
-            pos = original.find(search)
-            end = pos + len(search)
-            at_line_start = pos == 0 or original[pos - 1] == "\n"
-            if at_line_start and not search.endswith("\n"):
-                if end < len(original) and original[end] == "\n":
-                    return original[:pos] + original[end + 1 :], 1
-                if end + 1 < len(original) and original[end : end + 2] == "\r\n":
-                    return original[:pos] + original[end + 2 :], 1
-        return original.replace(search, replace, 1), 1
-
-    orig_lines = original.splitlines(keepends=True)
-    search_lines = search.splitlines()
-    if not search_lines:
-        return None, 0
-
-    # Tier 2: line-by-line rstrip match
-    target_r = [l.rstrip() for l in search_lines]
-    n = len(target_r)
-    r_matches = []
-    for i in range(len(orig_lines) - n + 1):
-        if [orig_lines[i + j].rstrip() for j in range(n)] == target_r:
-            r_matches.append(i)
-    if len(r_matches) == 1:
-        i = r_matches[0]
-        nl = "\r\n" if orig_lines[i].endswith("\r\n") else "\n"
-        rep_lines = [l + nl for l in replace.splitlines()]
-        if replace == "":
-            rep_lines = []
-        return "".join(orig_lines[:i] + rep_lines + orig_lines[i + n :]), 1
-
-    # Tier 3: unique stripped-line window match with verified uniform indentation shift
-    target_s = [l.strip() for l in search_lines]
-    s_matches = []
-    for i in range(len(orig_lines) - n + 1):
-        if [orig_lines[i + j].strip() for j in range(n)] == target_s:
-            s_matches.append(i)
-    if len(s_matches) == 1:
-        i = s_matches[0]
-        # Verify relative indentation consistency across all non-empty lines so Python nesting cannot be corrupted
-        non_empty_pairs = [
-            (_leading_indent(orig_lines[i + j]), _leading_indent(search_lines[j]))
-            for j in range(n)
-            if orig_lines[i + j].strip()
-        ]
-        if not non_empty_pairs:
-            return None, 0
-        orig_base = min((oi for oi, _ in non_empty_pairs), key=len)
-        search_base = min((si for _, si in non_empty_pairs), key=len)
-        for oi, si in non_empty_pairs:
-            if not oi.startswith(orig_base) or not si.startswith(search_base):
-                return None, 0
-            if oi[len(orig_base) :] != si[len(search_base) :]:
-                return None, 0
-
-        nl = "\r\n" if orig_lines[i].endswith("\r\n") else "\n"
-        rep_lines = []
-        if replace != "":
-            for line in replace.splitlines():
-                if not line.strip():
-                    rep_lines.append(nl)
-                    continue
-                if search_base and line.startswith(search_base):
-                    adjusted = orig_base + line[len(search_base) :]
-                elif not search_base:
-                    adjusted = orig_base + line
-                else:
-                    # Dedented relative to search_base: shift only when indentation style matches cleanly
-                    cur_ind = _leading_indent(line)
-                    if not search_base.startswith(cur_ind):
-                        return None, 0
-                    dedent_suffix = search_base[len(cur_ind) :]
-                    if not orig_base.endswith(dedent_suffix):
-                        return None, 0
-                    new_ind = orig_base[: len(orig_base) - len(dedent_suffix)]
-                    adjusted = new_ind + line[len(cur_ind) :]
-                rep_lines.append(adjusted + nl)
-        return "".join(orig_lines[:i] + rep_lines + orig_lines[i + n :]), 1
-
-    return None, 0
-
-
-def _apply_search_replace_blocks(original, blocks):
-    updated = original
-    applied = 0
-    skipped = 0
-    for idx, (search, replace) in enumerate(blocks, 1):
-        if not search.strip():
-            skipped += 1
-            print(f"  [warn] Edit #{idx} has empty SEARCH block (skipped)")
-            continue
-        new_text, count = _match_and_replace_lines(updated, search, replace)
-        if new_text is not None:
-            updated = new_text
-            applied += 1
-        elif count > 1:
-            skipped += 1
-            first_line = search.splitlines()[0].strip() if search.splitlines() else ""
-            print(
-                f"  [warn] Edit #{idx} matched {count} times (ambiguous; starts with: {first_line[:70]!r}) — skipped"
-            )
-        else:
-            skipped += 1
-            first_line = search.splitlines()[0].strip() if search.splitlines() else ""
-            print(f"  [warn] Edit #{idx} did not match (starts with: {first_line[:70]!r}) — skipped")
-    return updated, applied, skipped
-
-
-def _check_syntax(filepath, content):
-    _, ext = os.path.splitext(filepath.lower())
-    if ext == ".py":
-        try:
-            ast.parse(content, filename=filepath)
-            return True, "Python AST syntax OK"
-        except SyntaxError as exc:
-            return False, f"Python SyntaxError at line {exc.lineno}: {exc.msg}"
-    if ext == ".json":
-        try:
-            json.loads(content)
-            return True, "JSON syntax OK"
-        except Exception as exc:
-            return False, f"JSON syntax error: {exc}"
-    first_line = content.splitlines()[0] if content.splitlines() else ""
-    if ext in (".sh", ".bash") or bool(re.match(r"^#!.*\b(?:ba|da|a)?sh\b", first_line)):
-        if not shutil.which("bash"):
-            return True, None
-        try:
-            proc = subprocess.run(["bash", "-n"], input=content, text=True, capture_output=True, timeout=10)
-        except Exception:
-            return True, None
-        if proc.returncode == 0:
-            return True, "Bash syntax OK"
-        err = (proc.stderr or "").strip().splitlines()[0] if proc.stderr else "syntax error"
-        return False, f"Bash syntax error: {err}"
-    return True, None
-
-
-def _token_matches_file(line, rel_display, basename, extra_tokens=()):
-    """Match a filename token at path/word boundaries (avoids matching parent dir names)."""
-    candidates = [rel_display, basename]
-    if extra_tokens:
-        candidates.extend(extra_tokens)
-    seen = set()
-    for tok in candidates:
-        if not tok or tok in seen:
-            continue
-        seen.add(tok)
-        pat = r"(?<![\w./-])" + re.escape(tok) + r"(?![\w./-])"
-        if re.search(pat, line, flags=re.IGNORECASE):
-            return True
-    return False
-
-
-_SEVERITY_HEADING_RE = re.compile(
-    r"^#{1,6}\s+(?:critical|important|suggestions?|summary|findings|overview|code\s+review|review\s+summary)\b",
-    re.IGNORECASE,
-)
-_FILE_EXT_IN_HEADING_RE = re.compile(r"(?:/|\.[a-z0-9_+-]{1,8}\b)", re.IGNORECASE)
-
-
-def _extract_file_guidance(guidance_body, rel_display, basename, extra_tokens=()):
-    """
-    Extract only the review sections/bullets that specifically target (rel_display / basename),
-    preventing cross-file bleed when fixing from a multi-file review report.
-    """
-    lines = guidance_body.splitlines()
-    blocks = []  # list of (heading, file_heading, item_header, item_lines)
-    current_heading = ""
-    current_file_heading = ""
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        stripped = line.strip()
-
-        if stripped.startswith("#"):
-            # Track whether this heading is a severity/section heading or a file heading
-            # (never mistake filenames like `### llm_stack/review.py` for a severity heading)
-            if _SEVERITY_HEADING_RE.match(stripped) and not _FILE_EXT_IN_HEADING_RE.search(stripped):
-                current_heading = stripped
-                current_file_heading = ""
-            else:
-                current_file_heading = stripped
-            i += 1
-            continue
-
-        if re.match(r"^([-*]|\d+\.)\s+", stripped):
-            item_lines = [line]
-            item_header = stripped
-            i += 1
-            while i < len(lines):
-                nxt = lines[i]
-                nxt_s = nxt.strip()
-                if not nxt_s:
-                    # Peek ahead: keep blank line only if followed by indented continuation
-                    if i + 1 < len(lines) and (lines[i + 1].startswith("  ") or lines[i + 1].startswith("\t")):
-                        item_lines.append(nxt)
-                        i += 1
-                        continue
-                    break
-                if nxt_s.startswith("#") or re.match(r"^([-*]|\d+\.)\s+", nxt_s):
-                    # Top-level bullet (not indented) starts a new item
-                    if not (nxt.startswith("  ") or nxt.startswith("\t")):
-                        break
-                item_lines.append(nxt)
-                i += 1
-            blocks.append((current_heading, current_file_heading, item_header, item_lines))
-            continue
-
-        # Also capture prose paragraphs directly under an explicit file heading (e.g. `### router.py`)
-        if stripped and current_file_heading:
-            para_lines = [line]
-            i += 1
-            while i < len(lines):
-                nxt = lines[i]
-                nxt_s = nxt.strip()
-                if not nxt_s or nxt_s.startswith("#") or re.match(r"^([-*]|\d+\.)\s+", nxt_s):
-                    break
-                para_lines.append(nxt)
-                i += 1
-            blocks.append((current_heading, current_file_heading, stripped, para_lines))
-            continue
-
-        i += 1
-
-    matched_by_heading = {}
-    matched_count = 0
-    for heading, file_heading, item_header, item_lines in blocks:
-        # Match strictly on the bullet header or enclosing file heading (not arbitrary mentions in another file's body)
-        if _token_matches_file(item_header, rel_display, basename, extra_tokens=extra_tokens) or (
-            file_heading and _token_matches_file(file_heading, rel_display, basename, extra_tokens=extra_tokens)
-        ):
-            matched_by_heading.setdefault(heading, []).append("\n".join(item_lines))
-            matched_count += 1
-
-    if matched_count == 0:
-        return "", 0
-
-    out_parts = []
-    for heading, items in matched_by_heading.items():
-        if heading:
-            out_parts.append(heading)
-        out_parts.extend(items)
-        out_parts.append("")
-    return "\n".join(out_parts).strip(), matched_count
-
-
-def _print_colored_diff(diff_lines):
-    for line in diff_lines:
-        if line.startswith("+++") or line.startswith("---"):
-            print(f"\033[1m{line}\033[0m", end="")
-        elif line.startswith("@@"):
-            print(f"\033[36m{line}\033[0m", end="")
-        elif line.startswith("+"):
-            print(f"\033[32m{line}\033[0m", end="")
-        elif line.startswith("-"):
-            print(f"\033[31m{line}\033[0m", end="")
-        else:
-            print(line, end="")
-
-
-def _is_virtual_review_target(tok):
-    return tok == "stdin" or tok.startswith("git ")
-
-
-def _parse_review_report(filepath):
-    """Detect a saved llm-stack review report and extract its base dir and target files."""
-    if not os.path.isfile(filepath):
-        return False, None, []
-    try:
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            head = [f.readline().strip() for _ in range(8)]
-    except OSError:
-        return False, None, []
-
-    base_dir = None
-    targets = []
-    diff_files = []
-    found_marker = False
-    for line in head:
-        if line.startswith("# Review base:"):
-            base_dir = line.split(":", 1)[1].strip()
-            found_marker = True
-        elif line.startswith("# Review targets:"):
-            raw = line.split(":", 1)[1].strip()
-            targets = [t.strip() for t in raw.split(",") if t.strip() and not _is_virtual_review_target(t.strip())]
-            found_marker = True
-        elif line.startswith("# Review files:"):
-            raw = line.split(":", 1)[1].strip()
-            diff_files = [t.strip() for t in raw.split(",") if t.strip()]
-            found_marker = True
-    return found_marker, base_dir, (targets or diff_files)
 
 
 def _resolve_fix_files(targets, exts=None, base_dir=None):
-    resolved = []
-    seen = set()
+    resolved, seen = [], set()
     for target in targets:
         candidate = target
         if not os.path.exists(candidate) and base_dir:
@@ -395,13 +71,10 @@ def cmd_fix(args):
     raw_targets = list(args.files)
     report_base = None
 
-    # Allow both `llm-stack fix run/last-review.md` and `llm-stack fix` (no args)
     if len(raw_targets) == 1 and not from_file:
         is_rep, rep_base, rep_targets = _parse_review_report(raw_targets[0])
         if is_rep:
-            from_file = raw_targets[0]
-            raw_targets = rep_targets
-            report_base = rep_base
+            from_file, raw_targets, report_base = raw_targets[0], rep_targets, rep_base
             print(f"[info] Detected review report '{from_file}' -> targeting: {', '.join(raw_targets)}")
 
     if not raw_targets:
@@ -409,9 +82,7 @@ def cmd_fix(args):
         if candidate_report != "-" and os.path.isfile(candidate_report):
             is_rep, rep_base, rep_targets = _parse_review_report(candidate_report)
             if is_rep and rep_targets:
-                from_file = candidate_report
-                raw_targets = rep_targets
-                report_base = rep_base
+                from_file, raw_targets, report_base = candidate_report, rep_targets, rep_base
                 print(f"[info] Loaded targets from '{candidate_report}': {', '.join(raw_targets)}")
 
     target_files = _resolve_fix_files(raw_targets, exts=args.ext, base_dir=report_base)
@@ -419,7 +90,6 @@ def cmd_fix(args):
         print("Usage: llm-stack fix [file_or_dir...|review.md] [--from review.md] [--instruction '...']")
         sys.exit(1)
 
-    # Gather review / fix instructions
     guidance_parts = []
     if from_file:
         if from_file == "-":
@@ -442,10 +112,8 @@ def cmd_fix(args):
 
     if args.instruction:
         guidance_parts.append(f"Additional user instruction:\n{args.instruction}")
-
     guidance = "\n\n".join(p.strip() for p in guidance_parts if p.strip())
 
-    # Pick ordered fixer candidates (explicit --role, or topology-aware online coder with automatic failover)
     if args.role:
         rinfo = (cfg.get("roles") or {}).get(args.role) or {}
         role_ctx = int((rinfo.get("options") or {}).get("num_ctx", 16384))
@@ -455,18 +123,11 @@ def cmd_fix(args):
         if not reviewers:
             print("Error: no reachable machine available.")
             sys.exit(1)
-        # In parent-first mode prefer parent coder with children as failover; in offload mode prefer children with parent as failover
         parent_b = get_parent_backend(cfg)
         if get_orchestration_mode(cfg) == "offload":
-            fixer_candidates = sorted(
-                reviewers,
-                key=lambda r: (0 if get_node_role(cfg, r["node"]) == "child" else 1),
-            )
+            fixer_candidates = sorted(reviewers, key=lambda r: (0 if get_node_role(cfg, r["node"]) == "child" else 1))
         else:
-            fixer_candidates = sorted(
-                reviewers,
-                key=lambda r: (0 if r["node"] == parent_b else 1),
-            )
+            fixer_candidates = sorted(reviewers, key=lambda r: (0 if r["node"] == parent_b else 1))
     fixer_target = fixer_candidates[0]["target"]
     fixer_ctx = int(fixer_candidates[0].get("ctx", 8192))
 
@@ -476,14 +137,9 @@ def cmd_fix(args):
     if args.patch:
         print(f"[mode] Unified diff patch will be saved to {args.patch}")
 
-    # Strip metadata header lines when isolating per-file findings
     guidance_body = "\n".join(
-        line
-        for line in guidance.splitlines()
-        if not line.startswith("# Review base:")
-        and not line.startswith("# Review targets:")
-        and not line.startswith("# Review files:")
-        and not line.startswith("# Review skipped:")
+        line for line in guidance.splitlines()
+        if not line.startswith(("# Review base:", "# Review targets:", "# Review files:", "# Review skipped:"))
     )
 
     all_patches = []
@@ -498,7 +154,7 @@ def cmd_fix(args):
         "replacement lines\n"
         ">>>>>>> REPLACE\n\n"
         "Rules:\n"
-        "- Every SEARCH block MUST copy existing lines from the target file verbatim (exact indentation, no line numbers).\n"
+        "- Every SEARCH block MUST copy existing lines from the target file verbatim (exact indentation, no line numbers, no `[OMITTED UNCHANGED LINES]` markers).\n"
         "- Keep each SEARCH block small (3-15 lines with 2-3 surrounding context lines); never copy the entire file into one block.\n"
         "- Keep changes minimal, preserve existing style, and output valid code."
     )
@@ -515,7 +171,6 @@ def cmd_fix(args):
             except ValueError:
                 pass
 
-        # Strictly isolate review findings for this file to prevent cross-file hallucinations
         file_guidance = guidance_body
         if from_file or not args.instruction:
             filtered_text, matched_count = _extract_file_guidance(
@@ -526,8 +181,7 @@ def cmd_fix(args):
                 if args.instruction:
                     file_guidance = f"{file_guidance}\n\nAdditional user instruction:\n{args.instruction}"
             elif not args.instruction and (
-                len(target_files) > 1
-                or re.search(r"\bno concrete bugs (?:were )?found\b", guidance_body, re.IGNORECASE)
+                len(target_files) > 1 or re.search(r"\bno concrete bugs (?:were )?found\b", guidance_body, re.IGNORECASE)
             ):
                 print(f"\n[skip] {rel_display} (no review findings targeting this file)")
                 continue
@@ -539,57 +193,55 @@ def cmd_fix(args):
             print(f"\n[skip] {rel_display} is not valid UTF-8 (skipped to avoid encoding corruption).")
             continue
 
+        shown_source = original
+        windowed_mode = False
         if len(original) > args.max_chars:
-            print(f"\n[skip] {rel_display} is too large ({len(original)} chars > --max-chars {args.max_chars}).")
-            continue
-
-        safe_ctx_chars = int(max(2048, fixer_ctx - 2500) * 3.0)
-        if len(original) + len(file_guidance) > safe_ctx_chars:
+            windowed = _build_windowed_file_excerpt(original, file_guidance, args.max_chars)
+            if windowed is None:
+                print(
+                    f"\n[skip] {rel_display} is too large ({len(original)} chars > --max-chars {args.max_chars}) "
+                    "and has no line-anchored windows fitting budget."
+                )
+                continue
+            shown_source = windowed
+            windowed_mode = True
             print(
-                f"  [warn] {rel_display} + guidance ({len(original) + len(file_guidance)} chars) may exceed "
+                f"\n[info] {rel_display} ({len(original)} chars) exceeds --max-chars {args.max_chars}; "
+                f"using line-anchored context windows ({len(shown_source)} chars)."
+            )
+
+        safe_ctx_chars = int(max(2048, fixer_ctx - 2500) * 2.5)
+        if len(shown_source) + len(file_guidance) > safe_ctx_chars:
+            print(
+                f"  [warn] {rel_display} + guidance ({len(shown_source) + len(file_guidance)} chars) may exceed "
                 f"'{fixer_target}' num_ctx={fixer_ctx} (~{safe_ctx_chars} chars); consider --role with >=16k context."
             )
 
         print(f"\n--- Generating fixes for {rel_display} ({len(original.splitlines())} lines) ---", flush=True)
+        content_hdr = f"Windowed excerpts of {rel_display}" if windowed_mode else f"Current content of {rel_display}"
         user_prompt = (
             f"Target file to edit: {rel_display}\n"
             f"Apply the valid fixes below to {bname} using SEARCH/REPLACE blocks.\n\n"
             f"Findings / Fix instructions for {bname}:\n{file_guidance}\n\n"
-            f"Current content of {rel_display}:\n```\n{original}\n```"
+            f"{content_hdr}:\n```\n{shown_source}\n```"
         )
         fix_opts = {"temperature": 0.0}
         if args.max_tokens is not None:
             fix_opts["num_predict"] = args.max_tokens
+        messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}]
 
-        messages = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-
-        updated = None
-        applied = 0
-        raw_reply = ""
+        updated, applied, raw_reply = None, 0, ""
         for attempt in (1, 2):
             t0 = time.time()
-            body = None
-            backend = "?"
-            model = "?"
-            last_exc = None
+            body, backend, model, last_exc = None, "?", "?", None
             for c_idx, cand in enumerate(list(fixer_candidates)):
                 try:
                     body, backend, model = http_post_json(
                         f"{rurl}/api/chat",
-                        {
-                            "model": cand["target"],
-                            "messages": messages,
-                            "options": fix_opts,
-                            "think": False,
-                            "stream": False,
-                        },
+                        {"model": cand["target"], "messages": messages, "options": fix_opts, "think": False, "stream": False},
                         timeout=420.0,
                     )
                     if c_idx > 0:
-                        # Promote working failover candidate for subsequent files/attempts
                         fixer_candidates = fixer_candidates[c_idx:] + fixer_candidates[:c_idx]
                         fixer_target = fixer_candidates[0]["target"]
                         fixer_ctx = int(fixer_candidates[0].get("ctx", 8192))
@@ -597,23 +249,16 @@ def cmd_fix(args):
                 except Exception as exc:
                     last_exc = exc
                     if c_idx + 1 < len(fixer_candidates):
-                        nxt = fixer_candidates[c_idx + 1]
-                        print(
-                            f"  [warn] Fixer '{cand['target']}' failed ({exc}); "
-                            f"failing over to '{nxt['target']}'...",
-                            flush=True,
-                        )
+                        print(f"  [warn] Fixer '{cand['target']}' failed ({exc}); failing over to '{fixer_candidates[c_idx + 1]['target']}'...", flush=True)
             if body is None:
                 print(f"  [ERR] Model call failed: {last_exc}")
                 break
 
             wall = time.time() - t0
-            eval_c = body.get("eval_count", 0)
-            eval_ns = body.get("eval_duration", 0)
+            eval_c, eval_ns = body.get("eval_count", 0), body.get("eval_duration", 0)
             tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
             raw_reply = (body.get("message", {}).get("content") or "").strip()
-            attempt_lbl = "" if attempt == 1 else " (retry)"
-            print(f"  [{backend}:{model}]{attempt_lbl} {eval_c} tok @ {tps:.1f} tok/s ({wall:.1f}s)")
+            print(f"  [{backend}:{model}]{'' if attempt == 1 else ' (retry)'} {eval_c} tok @ {tps:.1f} tok/s ({wall:.1f}s)")
 
             if "NO_CHANGES_NEEDED" in raw_reply and "<<<<<<< SEARCH" not in raw_reply:
                 print("  No changes needed.")
@@ -624,21 +269,16 @@ def cmd_fix(args):
             if blocks:
                 cand, n_app, n_skip = _apply_search_replace_blocks(original, blocks)
                 if n_app > 0 and cand != original:
-                    updated = cand
-                    applied = n_app
+                    updated, applied = cand, n_app
                     break
                 retry_reason = f"Your SEARCH blocks did not match verbatim ({n_skip} failed)."
             else:
-                fallback = _extract_full_file_fallback(raw_reply, original)
+                fallback = None if windowed_mode else _extract_full_file_fallback(raw_reply, original)
                 if fallback is not None and fallback != original:
                     print("  [info] Model returned a full rewritten file; computing unified diff...")
-                    updated = fallback
-                    applied = 1
+                    updated, applied = fallback, 1
                     break
-                retry_reason = (
-                    "Your output contained neither valid <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks "
-                    "nor a complete rewritten file."
-                )
+                retry_reason = "Your output contained no valid <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks."
 
             if attempt == 1:
                 print(f"  [retry] {retry_reason} Requesting strict format...")
@@ -646,11 +286,7 @@ def cmd_fix(args):
                 messages.append(
                     {
                         "role": "user",
-                        "content": (
-                            f"{retry_reason}\n"
-                            "Retry now: output ONLY exact <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks "
-                            "(copying original lines verbatim, 3-15 lines each), with no prose."
-                        ),
+                        "content": f"{retry_reason}\nRetry now: output ONLY exact <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks (copying original lines verbatim, 3-15 lines each), with no prose.",
                     }
                 )
             else:
@@ -663,8 +299,7 @@ def cmd_fix(args):
 
         syntax_ok, syntax_msg = _check_syntax(fpath, updated)
         if syntax_msg:
-            tag = "OK" if syntax_ok else "WARN"
-            print(f"  [check:{tag}] {syntax_msg}")
+            print(f"  [check:{'OK' if syntax_ok else 'WARN'}] {syntax_msg}")
 
         diff_lines = list(
             difflib.unified_diff(
@@ -684,11 +319,9 @@ def cmd_fix(args):
 
         if args.dry_run:
             continue
-
         if not syntax_ok and not args.force:
             print(f"  [blocked] Refusing to apply/emit {rel_display} due to syntax error (pass --force to override).")
             continue
-
         if args.patch:
             all_patches.append("".join(diff_lines))
             continue
@@ -701,15 +334,12 @@ def cmd_fix(args):
                     with open("/dev/tty", "r", encoding="utf-8") as tty_in:
                         sys.stdout.write(prompt_str)
                         sys.stdout.flush()
-                        ans = tty_in.readline().strip().lower()
-                        should_apply = ans in ("y", "yes", "o", "oui")
+                        should_apply = tty_in.readline().strip().lower() in ("y", "yes", "o", "oui")
                 except OSError:
                     print("  [skipped] stdin was consumed by '--from -' and /dev/tty is unavailable (use --yes, --dry-run, or --patch).")
-                    should_apply = False
             else:
                 try:
-                    ans = input(prompt_str).strip().lower()
-                    should_apply = ans in ("y", "yes", "o", "oui")
+                    should_apply = input(prompt_str).strip().lower() in ("y", "yes", "o", "oui")
                 except EOFError:
                     should_apply = False
 
@@ -725,4 +355,3 @@ def cmd_fix(args):
             print(f"\n[patch] Saved unified diff to {args.patch} (apply with: git apply {args.patch})")
         else:
             print(f"\n[patch] No applicable edits generated; '{args.patch}' was not written.")
-
