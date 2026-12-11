@@ -3,6 +3,7 @@
 import re
 
 _TOOL_CAPABLE_FAMILIES = (
+    "qwen4",
     "qwen3",
     "qwen2.5",
     "glm",

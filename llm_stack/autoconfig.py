@@ -140,7 +140,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
                     agent_pool,
                     key=lambda m: (
                         not m["is_coder"],
-                        "qwen3" in m["name"].lower() or "glm" in m["name"].lower(),
+                        any(fam in m["name"].lower() for fam in ("qwen4", "qwen3", "glm")),
                         recommend_options(hw, m)["num_ctx"],
                         m["params_b"],
                     ),
@@ -198,7 +198,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
                 agent_pool,
                 key=lambda m: (
                     not m["is_coder"],
-                    "qwen3" in m["name"].lower() or "glm" in m["name"].lower(),
+                    any(fam in m["name"].lower() for fam in ("qwen4", "qwen3", "glm")),
                     recommend_options(hw, m)["num_ctx"],
                     m["params_b"],
                 ),
