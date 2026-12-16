@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 
-from .core import base_model_key, http_get_json, http_post_json, is_enabled
+from .core import base_model_key, get_backend_engine, http_get_json, http_post_json, is_enabled
 from .model_catalog import (
     infer_has_tools,
     infer_has_vision,
@@ -120,12 +120,12 @@ def parse_hardware_probe(output):
 
 
 def probe_node_hardware(binfo):
-    """Detect GPU, VRAM, and system RAM for a local or SSH backend (best effort)."""
+    """Detect GPU, VRAM, and system RAM for a local, SSH, or SSH-annotated HTTP backend (best effort)."""
     btype = binfo.get("type", "http")
+    ssh_host = (binfo.get("ssh_host") or "").strip()
     if btype == "local":
         cmd = ["sh", "-c", _HW_PROBE_SH]
-    elif btype == "ssh":
-        ssh_host = (binfo.get("ssh_host") or "").strip()
+    elif btype == "ssh" or ssh_host:
         if not ssh_host or ssh_host.startswith("-"):
             return {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
@@ -153,12 +153,12 @@ _DISK_PROBE_SH = (
 
 
 def probe_node_disk_free_gb(binfo):
-    """Return available disk space (in GB) on the Ollama model partition for a local or SSH node, or None."""
+    """Return available disk space (in GB) on the model partition for a local or SSH-reachable node, or None."""
     btype = binfo.get("type", "http")
+    ssh_host = (binfo.get("ssh_host") or "").strip()
     if btype == "local":
         cmd = ["sh", "-c", _DISK_PROBE_SH]
-    elif btype == "ssh":
-        ssh_host = (binfo.get("ssh_host") or "").strip()
+    elif btype == "ssh" or ssh_host:
         if not ssh_host or ssh_host.startswith("-"):
             return None
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
@@ -337,6 +337,48 @@ def probe_node_models(burl, bench=False, hw=None, prefetched_tags=None):
     return models
 
 
+def probe_llama_cpp_models(burl, hw=None):
+    """Query llama-server /v1/models and /props and return normalized model metadata."""
+    get_fn = _auto_attr("http_get_json", http_get_json)
+    base = burl.rstrip("/")
+    v1 = get_fn(f"{base}/v1/models", timeout=3.0)
+    if not isinstance(v1, dict) or not isinstance(v1.get("data"), list):
+        return None
+    props = get_fn(f"{base}/props", timeout=2.5) or {}
+    n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+    models = []
+    for entry in v1["data"]:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        mname = str(entry["id"])
+        meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+        size_b = meta.get("size") or 0
+        size_gb = round(size_b / (1024 ** 3), 2) if size_b else 4.5
+        n_params = meta.get("n_params") or 0
+        params_b = round(n_params / 1e9, 1) if n_params else parse_param_size("", mname)
+        models.append(
+            {
+                "name": mname,
+                "base_key": base_model_key(mname),
+                "size_gb": size_gb,
+                "params_b": params_b,
+                "family": "",
+                "quant": "",
+                "quant_quality": parse_quant_quality("", mname),
+                "is_moe": is_moe_model(mname),
+                "capabilities": ["tools"] + (["vision"] if infer_has_vision(None, mname) else []),
+                "has_tools": infer_has_tools(None, mname, default_optimistic=True),
+                "has_vision": infer_has_vision(None, mname),
+                "baked_ctx": int(n_ctx) if n_ctx else None,
+                "is_coder": ("coder" in mname.lower() or "code" in mname.lower()),
+                "is_reasoner": is_reasoner_model(mname),
+                "is_uncensored": ("uncensored" in mname.lower()),
+                "tps": None,
+            }
+        )
+    return models
+
+
 def probe_cluster(cfg, bench=False):
     """Probe hardware and installed models across all enabled backends in parallel."""
     backends = cfg.get("backends", {})
@@ -350,6 +392,10 @@ def probe_cluster(cfg, bench=False):
         burl = binfo.get("url")
         if not burl:
             return bname, {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}, None
+        if get_backend_engine(binfo) == "llama.cpp":
+            hw = probe_node_hardware(binfo)
+            models = probe_llama_cpp_models(burl, hw=hw)
+            return bname, hw, models
         tags = get_fn(f"{burl.rstrip('/')}/api/tags", timeout=3.0)
         if tags is None:
             return bname, {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}, None

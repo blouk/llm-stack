@@ -13,7 +13,7 @@ import time
 
 from llm_stack.autoconfig import cmd_auto, cmd_sync
 from llm_stack.chat import cmd_ask, cmd_delegate, cmd_test, cmd_warmup
-from llm_stack.core import VALID_ORCHESTRATION_MODES, VALID_POOL_STRATEGIES
+from llm_stack.core import VALID_ENGINES, VALID_ORCHESTRATION_MODES, VALID_POOL_STRATEGIES
 from llm_stack.fix import cmd_fix
 from llm_stack.nodes import (
     cmd_doctor,
@@ -22,6 +22,7 @@ from llm_stack.nodes import (
     cmd_model_list,
     cmd_model_sync_ctx,
     cmd_node_add,
+    cmd_node_direct,
     cmd_node_list,
     cmd_node_remove,
     cmd_node_toggle,
@@ -43,6 +44,7 @@ from llm_stack.opencode import (
     cmd_opencode_status,
     cmd_opencode_wrapper,
 )
+from llm_stack.provision import cmd_node_provision
 from llm_stack.review import cmd_review
 from llm_stack.upgrade import cmd_upgrade
 
@@ -194,11 +196,47 @@ def build_parser():
     p_nadd.add_argument("--ssh-port", type=int, help="SSH port if different from 22")
     p_nadd.add_argument("--remote-port", type=int, default=11434, help="Remote Ollama port (default: 11434)")
     p_nadd.add_argument("--local-port", type=int, help="Local tunnel port (default: auto >= 11435)")
-    p_nadd.add_argument("--url", help="Direct HTTP URL (e.g. http://192.168.1.50:11434)")
+    p_nadd.add_argument("--url", help="Direct HTTP URL (e.g. http://192.168.1.50:11434 or :8080 for llama-server)")
+    p_nadd.add_argument("--ssh-host", help="Optional SSH alias alongside --url so hardware/disk/doctor probes still work")
+    p_nadd.add_argument("--engine", choices=VALID_ENGINES, default="ollama", help="Backend inference engine: ollama (default) or llama.cpp")
     p_nadd.add_argument("--desc", default="", help="Human-readable machine description")
     p_nadd.add_argument("--replace", action="store_true", help="Overwrite if the node already exists")
     p_nadd.add_argument("--connect", action="store_true", help="Open tunnel even if router is stopped")
     p_nadd.add_argument("--auto", action="store_true", help="Automatically probe, configure roles/pools, bake num_ctx, and sync OpenCode")
+
+    p_ndir = nsub.add_parser(
+        "direct",
+        help="Migrate an SSH-tunneled node to direct LAN HTTP with strict firewall filtering (keeps ssh_host for probes)",
+    )
+    p_ndir.add_argument("name", help="Name of the existing remote node (e.g. lou, nwi-laptop)")
+    p_ndir.add_argument("--ip", help="Override remote LAN/WireGuard IP (default: auto-resolved from ssh_host)")
+    p_ndir.add_argument("--port", type=int, help="Remote Ollama/llama-server port (default: node's remote_port or 11434)")
+    p_ndir.add_argument("--allow-ip", help="Parent IP allowed through remote firewall (default: auto-detected local route IP)")
+    p_ndir.add_argument("--vulkan", action="store_true", help="Enable OLLAMA_VULKAN=1 for AMD GPU acceleration")
+    p_ndir.add_argument("--skip-remote", action="store_true", help="Only update config.json without modifying remote systemd/firewall")
+    p_ndir.add_argument("--dry-run", action="store_true", help="Print the remote setup command and config changes without applying")
+
+    p_nprov = nsub.add_parser(
+        "provision",
+        help="Auto-install & configure llama-server or Ollama on a remote machine over SSH from this host",
+    )
+    p_nprov.add_argument("name", help="Node name (existing node like lou/nwi-laptop, or a new machine name)")
+    p_nprov.add_argument("--ssh", help="SSH alias or user@host (optional if node already exists with ssh_host)")
+    p_nprov.add_argument("--ssh-port", type=int, help="SSH port if different from 22")
+    p_nprov.add_argument("--engine", choices=VALID_ENGINES, default="llama.cpp", help="Engine to install: llama.cpp (default) or ollama")
+    p_nprov.add_argument("--tier", choices=("agent", "coder", "deep", "fast"), help="Override auto-detected hardware tier")
+    p_nprov.add_argument("--hf", help="Override Hugging Face GGUF for llama.cpp (e.g. unsloth/gemma-4-26B-A4B-it-GGUF:Q4_K_M)")
+    p_nprov.add_argument("--alias", help="Override served model alias for llama.cpp")
+    p_nprov.add_argument("--ctx", type=int, help="Override context window (-c) for llama.cpp")
+    p_nprov.add_argument("--model", help="Override Ollama model to pull when --engine ollama")
+    p_nprov.add_argument("--ip", help="Override remote LAN/VPN IP")
+    p_nprov.add_argument("--port", type=int, help="Remote server port (default: 8080 for llama.cpp, 11434 for ollama)")
+    p_nprov.add_argument("--allow-ip", help="Parent IP allowed through remote firewall (default: auto-detected)")
+    p_nprov.add_argument("--vulkan", action="store_true", help="Force Vulkan acceleration on AMD nodes")
+    p_nprov.add_argument("--rebuild", action="store_true", help="Force rebuilding llama-server even if already installed")
+    p_nprov.add_argument("--keep-ollama", action="store_true", help="Do not disable Ollama when provisioning llama.cpp")
+    p_nprov.add_argument("--no-sync", action="store_true", help="Skip automatic OpenCode re-sync after provisioning")
+    p_nprov.add_argument("--dry-run", action="store_true", help="Probe remote hardware and preview the full provisioning script")
 
     p_nrm = nsub.add_parser("remove", help="Remove a machine and close its tunnel")
     p_nrm.add_argument("name", help="Name of the machine to remove")
@@ -383,6 +421,10 @@ def main():
                 cmd_node_list()
             elif args.node_cmd == "add":
                 cmd_node_add(args)
+            elif args.node_cmd == "direct":
+                cmd_node_direct(args)
+            elif args.node_cmd == "provision":
+                cmd_node_provision(args)
             elif args.node_cmd == "remove":
                 cmd_node_remove(args)
             elif args.node_cmd == "enable":

@@ -1,8 +1,12 @@
 # llm-stack
 
-Zero-dependency multi-machine **Ollama** router and CLI (Python 3 stdlib only).
+Zero-dependency multi-machine **Ollama + llama.cpp (`llama-server`)** router and CLI (Python 3 stdlib only).
 
-Turn multiple local, SSH, or LAN machines into **one unified OpenAI (`/v1`) + Ollama (`/api`) endpoint** at `http://127.0.0.1:11400`, with role routing, latency-aware pools, automatic failover, SSH tunnel auto-reconnect, OpenCode integration, and parallel multi-GPU code reviews.
+Turn multiple local, direct-LAN HTTP, or SSH machines into **one unified OpenAI (`/v1`) + Ollama (`/api`) endpoint** at `http://127.0.0.1:11400`, with role routing, latency-aware pools, multimodal vision routing, autonomous model upgrades, SSH tunnel auto-reconnect, dynamic OpenCode integration, and parallel multi-GPU code reviews.
+
+> **Step-by-step setup guides:**
+> - [Remote Machine Setup Guide (LAN HTTP, AMD Vulkan / CUDA GPU Acceleration & Firewall)](docs/REMOTE_SETUP.md)
+> - [Using `llama-server` (`llama.cpp`) with Speculative Decoding & Mixed Clusters](docs/LLAMA_SERVER.md)
 
 ```text
 OpenCode / Continue / Cline / curl / CLI
@@ -168,7 +172,7 @@ The router also runs a background SSH watchdog (configurable via `LLM_STACK_WATC
 | --- | --- |
 | **Lifecycle** | `start`, `stop`, `restart`, `status`, `stats [-n N] [--json]`, `mode [parent-first\|offload]`, `doctor [--fix]`, `logs`, `warmup`, `test` |
 | **Auto & Sync** | `auto [--apply] [--replace] [--multi-model] [--bench]`, `sync [--auto] [--hybrid\|--local-primary] [--dry-run]`, `upgrade [--check\|--yes] [--prune] [--node N]` |
-| **Nodes** | `node list`, `node add <name> (--ssh <host> \| --url <http>) [--auto]`, `node enable\|disable\|remove <name>` |
+| **Nodes** | `node list`, `node add <name> (--ssh <host> \| --url <http> [--ssh-host H]) [--engine ollama\|llama.cpp] [--auto]`, `node provision <name> [--engine llama.cpp\|ollama]`, `node direct <name> [--vulkan]`, `node enable\|disable\|remove <name>` |
 | **Roles** | `role list`, `role add <role> <node> <model> [--ctx N]`, `role remove <role>` |
 | **Pools** | `pool list`, `pool add <pool> <targets...> [--strategy smart\|least-busy\|fastest\|failover\|round-robin]`, `pool remove <pool>` |
 | **Models** | `model list`, `model sync-ctx [--role R] [--dry-run] [--update-config]` |
@@ -193,12 +197,14 @@ llm_stack/
   doctor.py              # Cluster status, live router stats, logs & interactive doctor --fix
   probe.py               # SSH/local hardware probing & Ollama model inspection/micro-bench
   autoconfig.py          # Zero-Swap & Multi-Model cluster planner + one-command sync
-  opencode.py            # OpenCode provider, 7-agent wiring, hybrid mode & live reload (+ opencode_templates.py)
+  upgrade.py             # Autonomous ollama.com catalog discovery, safe pull, tools/VRAM smoke-test & rollback
+  opencode.py            # OpenCode provider, 7-agent wiring, dynamic prepare/launch, hybrid mode & live badges
   chat.py                # Streaming chat, warmup, benchmark, ask & delegate
   review/                # Modular multi-GPU review (discovery, chunking, static_check, executor, synthesis, runner)
   patcher.py             # 3-tier SEARCH/REPLACE patch engine, syntax checks & large-file line windowing
   fix.py                 # Safe interactive/patch fix workflow with failover & diff preview
-tests/                   # Zero-dependency stdlib unittest suite (101 tests)
+docs/                    # Easy step-by-step remote machine (LAN/Vulkan/CUDA) & llama-server guides
+tests/                   # Zero-dependency stdlib unittest suite (140+ tests)
 ```
 
 Run the unit test suite (zero external dependencies):

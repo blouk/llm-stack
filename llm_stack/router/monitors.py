@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from ..core import build_ssh_tunnel_cmd, is_enabled, read_pidfile_alive, rotate_log_if_needed
+from ..core import build_ssh_tunnel_cmd, get_backend_engine, is_enabled, read_pidfile_alive, rotate_log_if_needed
 from .state import (
     COOLDOWN_SECONDS,
     DEFAULT_STATE,
@@ -57,9 +57,9 @@ def tcp_port_open(host, port, timeout=0.5):
 
 
 def poll_vram_once(cfg, state=DEFAULT_STATE):
-    """Probe /api/ps across enabled backends in parallel and sync warm VRAM + online health state."""
+    """Probe /api/ps (Ollama) or /v1/models (llama.cpp) across enabled backends in parallel and sync health state."""
     enabled_items = [
-        (bname, binfo["url"])
+        (bname, binfo["url"], get_backend_engine(binfo))
         for bname, binfo in (cfg.get("backends") or {}).items()
         if is_enabled(binfo) and binfo.get("url")
     ]
@@ -68,11 +68,17 @@ def poll_vram_once(cfg, state=DEFAULT_STATE):
 
     get_json = rt_attr("backend_get_json", backend_get_json)
 
-    def _probe(bname, burl):
+    def _probe(bname, burl, engine):
         with state.state_lock:
             in_flight_now = state.in_flight.get(bname, 0)
-        # Use a more forgiving /api/ps timeout while a backend is actively computing heavy prefills
+        # Use a more forgiving timeout while a backend is actively computing heavy prefills
         ps_timeout = 3.5 if in_flight_now > 0 else 1.5
+        if engine == "llama.cpp":
+            v1 = get_json(burl, "/v1/models", timeout=ps_timeout, quiet=True)
+            if isinstance(v1, dict) and isinstance(v1.get("data"), list):
+                m_objs = [{"name": m.get("id")} for m in v1["data"] if isinstance(m, dict) and m.get("id")]
+                return bname, burl, {"models": m_objs}, {"models": m_objs}
+            return bname, burl, None, None
         ps = get_json(burl, "/api/ps", timeout=ps_timeout, quiet=True)
         tags = None
         if ps is not None:
@@ -91,7 +97,7 @@ def poll_vram_once(cfg, state=DEFAULT_STATE):
         return bname, burl, ps, tags
 
     with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
-        futs = [pool.submit(_probe, bname, burl) for bname, burl in enabled_items]
+        futs = [pool.submit(_probe, bname, burl, engine) for bname, burl, engine in enabled_items]
         for fut in as_completed(futs):
             try:
                 bname, burl, ps, tags = fut.result()

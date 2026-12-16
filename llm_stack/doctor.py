@@ -11,6 +11,7 @@ import sys
 
 from .core import (
     LOG_DIR,
+    get_backend_engine,
     get_node_role,
     get_orchestration_mode,
     get_parent_backend,
@@ -46,13 +47,20 @@ def cmd_status():
     if enabled_nodes:
         get_fn = _nodes_attr("http_get_json", http_get_json)
 
-        def _probe_status(bname, burl):
+        def _probe_status(bname, binfo):
+            burl = binfo["url"].rstrip("/")
+            if get_backend_engine(binfo) == "llama.cpp":
+                v1 = get_fn(f"{burl}/v1/models")
+                if not isinstance(v1, dict) or not isinstance(v1.get("data"), list):
+                    return bname, None, None
+                m_list = [{"name": m.get("id")} for m in v1["data"] if isinstance(m, dict) and m.get("id")]
+                return bname, {"models": m_list}, {"models": m_list}
             tags = get_fn(f"{burl}/api/tags")
             ps = get_fn(f"{burl}/api/ps") if tags is not None else None
             return bname, tags, ps
 
         with ThreadPoolExecutor(max_workers=len(enabled_nodes)) as pool:
-            futs = [pool.submit(_probe_status, n, b["url"].rstrip("/")) for n, b in enabled_nodes]
+            futs = [pool.submit(_probe_status, n, b) for n, b in enabled_nodes]
             for fut in as_completed(futs):
                 try:
                     bn, tags, ps = fut.result()
@@ -113,21 +121,21 @@ def cmd_status():
 
 
 def _probe_ollama_env(binfo):
-    """Best-effort inspection of Ollama engine env flags on local or SSH nodes."""
+    """Best-effort inspection of Ollama engine env flags on local, SSH, or SSH-annotated HTTP nodes."""
     btype = binfo.get("type", "http")
+    ssh_host = (binfo.get("ssh_host") or "").strip()
     probe_sh = (
         'pid=$(pgrep -f "[o]llama serve" 2>/dev/null | head -n1); '
         '[ -z "$pid" ] && pid=$(pgrep -x ollama 2>/dev/null | head -n1); '
         'if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then '
-        '  tr "\\0" "\\n" < "/proc/$pid/environ" | grep -E "^OLLAMA_" || true; '
+        '  tr "\\0" "\\n" < "/proc/$pid/environ" | grep -E "^(OLLAMA_|HSA_|ROCR_|GGML_VK_)" || true; '
         'elif command -v systemctl >/dev/null 2>&1; then '
         '  systemctl show ollama -p Environment 2>/dev/null || true; '
         'fi'
     )
     if btype == "local":
         cmd = ["sh", "-c", probe_sh]
-    elif btype == "ssh" and binfo.get("ssh_host"):
-        ssh_host = binfo["ssh_host"]
+    elif (btype == "ssh" or ssh_host) and ssh_host:
         if ssh_host.startswith("-"):
             return None
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
@@ -141,6 +149,7 @@ def _probe_ollama_env(binfo):
         if proc.returncode != 0:
             return None
         env_map = {}
+        env_prefixes = ("OLLAMA_", "HSA_", "ROCR_", "GGML_VK_")
         for line in proc.stdout.splitlines():
             line = line.strip()
             if line.startswith("Environment="):
@@ -152,15 +161,20 @@ def _probe_ollama_env(binfo):
                 for tok in tokens:
                     if "=" in tok:
                         k, v = tok.split("=", 1)
-                        if k.startswith("OLLAMA_"):
+                        if k.startswith(env_prefixes):
                             env_map[k] = v.strip('"')
             elif "=" in line:
                 k, v = line.split("=", 1)
-                if k.startswith("OLLAMA_"):
+                if k.startswith(env_prefixes):
                     env_map[k] = v.strip()
         return env_map
     except Exception:
         return None
+
+
+def _looks_like_amd_node(binfo):
+    desc = str(binfo.get("description") or "").lower()
+    return any(tok in desc for tok in ("amd", "radeon", "rx ", "hawkpoint", "rdna", "vulkan"))
 
 
 def cmd_doctor(fix=False):
@@ -180,7 +194,7 @@ def cmd_doctor(fix=False):
     else:
         print(f"[WARN] Router {rurl} is DOWN — run 'llm-stack start'")
 
-    print("\n--- Node Engine Audit (Flash Attention, KV Cache q8_0, Keep-Alive) ---")
+    print("\n--- Node Engine Audit (Flash Attention, KV Cache q8_0, GPU Accel, Keep-Alive) ---")
     needs_systemd_tip = []
     offline_backends = set()
     for bname, binfo in cfg.get("backends", {}).items():
@@ -191,6 +205,20 @@ def cmd_doctor(fix=False):
         if not burl:
             print(f"  [WARN] {bname:12s} missing url")
             continue
+        engine = get_backend_engine(binfo)
+        if engine == "llama.cpp":
+            models_v1 = get_fn(f"{burl}/v1/models", timeout=2.0)
+            if models_v1 is None and not is_up_fn(f"{burl}/health"):
+                offline_backends.add(bname)
+                print(f"  [ERR]  {bname:12s} offline ({burl}) [llama.cpp]")
+                continue
+            props = get_fn(f"{burl}/props", timeout=2.0) or {}
+            slots = props.get("total_slots") or len(get_fn(f"{burl}/slots", timeout=1.5) or []) or "?"
+            n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx") or "?"
+            m_ids = [m.get("id") for m in ((models_v1 or {}).get("data") or []) if isinstance(m, dict) and m.get("id")]
+            print(f"  [OK]   {bname:12s} [llama.cpp] models={', '.join(m_ids) or '-'} | n_ctx={n_ctx} | slots={slots}")
+            continue
+
         if not is_up_fn(f"{burl}/api/version"):
             offline_backends.add(bname)
             print(f"  [ERR]  {bname:12s} offline ({burl})")
@@ -203,6 +231,8 @@ def cmd_doctor(fix=False):
         kv = env_map.get("OLLAMA_KV_CACHE_TYPE", "(unset)")
         ka = env_map.get("OLLAMA_KEEP_ALIVE", "(unset)")
         ml = env_map.get("OLLAMA_MAX_LOADED_MODELS", "(unset)")
+        vk = env_map.get("OLLAMA_VULKAN", "(unset)")
+        hsa = env_map.get("HSA_OVERRIDE_GFX_VERSION", "")
         issues = []
         if fa not in ("1", "true", "TRUE"):
             issues.append("OLLAMA_FLASH_ATTENTION=1")
@@ -210,28 +240,53 @@ def cmd_doctor(fix=False):
             issues.append("OLLAMA_KV_CACHE_TYPE=q8_0")
         if ka == "(unset)":
             issues.append("OLLAMA_KEEP_ALIVE=30m")
-        print(f"  {'[OK]  ' if not issues else '[WARN]'} {bname:12s} FA={fa} | KV={kv} | KEEP_ALIVE={ka} | MAX_MODELS={ml}")
+        is_amd = _looks_like_amd_node(binfo)
+        if is_amd and vk not in ("1", "true", "TRUE") and not hsa:
+            issues.append("OLLAMA_VULKAN=1 (AMD GPU acceleration)")
+        vk_s = f" | VULKAN={vk}" if (is_amd or vk != "(unset)") else ""
+        print(f"  {'[OK]  ' if not issues else '[WARN]'} {bname:12s} FA={fa} | KV={kv} | KEEP_ALIVE={ka} | MAX_MODELS={ml}{vk_s}")
+        # Warn if a loaded model is running 0% GPU (CPU-only fallback!)
+        ps = get_fn(f"{burl}/api/ps", timeout=2.0)
+        for lm in ((ps or {}).get("models") or []):
+            if isinstance(lm, dict) and (lm.get("size") or 0) > 0:
+                vram_b = lm.get("size_vram") or 0
+                if vram_b == 0 and is_amd:
+                    print(
+                        f"         [WARN] Model '{lm.get('name')}' is running 0% GPU (CPU-only)! "
+                        "Enable OLLAMA_VULKAN=1 and ensure the ollama user is in the 'render' and 'video' groups."
+                    )
         if issues:
             print(f"         Missing optimizations: {', '.join(issues)}")
-            if binfo.get("type") in ("ssh", "local"):
-                needs_systemd_tip.append((bname, binfo))
+            if binfo.get("type") in ("ssh", "local") or binfo.get("ssh_host"):
+                needs_systemd_tip.append((bname, binfo, is_amd))
 
     if needs_systemd_tip:
         if fix:
             print("\n--- Applying Ollama systemd drop-ins ---")
-            for bname, binfo in needs_systemd_tip:
+            for bname, binfo, is_amd in needs_systemd_tip:
                 btype = binfo.get("type", "http")
                 is_constrained = (
                     binfo.get("vram_constrained", True) is not False
                     or int(binfo.get("max_concurrency", 1)) <= 1
                 )
                 max_models = 1 if is_constrained else max(2, int(binfo.get("max_concurrency", 2)))
+                env_lines = [
+                    "Environment=OLLAMA_FLASH_ATTENTION=1",
+                    "Environment=OLLAMA_KV_CACHE_TYPE=q8_0",
+                    "Environment=OLLAMA_KEEP_ALIVE=30m",
+                    f"Environment=OLLAMA_MAX_LOADED_MODELS={max_models}",
+                ]
+                if is_amd:
+                    env_lines.append("Environment=OLLAMA_VULKAN=1")
+                if btype == "http":
+                    import urllib.parse as _up
+
+                    p_port = _up.urlparse(binfo.get("url", "")).port or 11434
+                    env_lines.append(f"Environment=OLLAMA_HOST=0.0.0.0:{p_port}")
+                unit_body = "[Service]\\n" + "\\n".join(env_lines) + "\\n"
                 dropin_script = (
                     "sudo mkdir -p /etc/systemd/system/ollama.service.d && "
-                    "printf '[Service]\\nEnvironment=OLLAMA_FLASH_ATTENTION=1\\n"
-                    "Environment=OLLAMA_KV_CACHE_TYPE=q8_0\\n"
-                    "Environment=OLLAMA_KEEP_ALIVE=30m\\n"
-                    f"Environment=OLLAMA_MAX_LOADED_MODELS={max_models}\\n' "
+                    f"printf '{unit_body}' "
                     "| sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf >/dev/null && "
                     "sudo systemctl daemon-reload && sudo systemctl restart ollama"
                 )
@@ -265,6 +320,9 @@ def cmd_doctor(fix=False):
             continue
         if bname in offline_backends:
             print(f"  [skip] {rname:16s} ({bname} offline)")
+            continue
+        if get_backend_engine(binfo) == "llama.cpp":
+            print(f"  [OK]   {rname:16s} {bname}:{model_name} (llama.cpp native n_ctx)")
             continue
         try:
             show, _, _ = post_fn(f"{binfo['url'].rstrip('/')}/api/show", {"name": model_name}, timeout=3.0)

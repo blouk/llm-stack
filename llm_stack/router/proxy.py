@@ -9,7 +9,7 @@ import sys
 import time
 import urllib.parse
 
-from ..core import get_node_role, get_orchestration_mode, get_parent_backend, is_enabled
+from ..core import get_backend_engine, get_node_role, get_orchestration_mode, get_parent_backend, is_enabled
 from .monitors import backend_get_json
 from .routing import maybe_promote_v1_baked_model, resolve_and_acquire_first, resolve_pool_targets
 from .state import (
@@ -59,6 +59,50 @@ def _sanitize_header_value(value):
     """Strip CR/LF and coerce to ASCII-safe header text to prevent header injection or encoding errors."""
     text = str(value).replace("\r", "").replace("\n", "")
     return text.encode("ascii", errors="ignore").decode("ascii")
+
+
+def _ollama_chat_to_openai_payload(cand_body, real_model):
+    """Translate an Ollama /api/chat payload into an OpenAI /v1/chat/completions payload for llama-server."""
+    out = {
+        "model": real_model,
+        "messages": cand_body.get("messages") or [],
+        "stream": bool(cand_body.get("stream", True)),
+    }
+    if cand_body.get("tools"):
+        out["tools"] = cand_body["tools"]
+    opts = cand_body.get("options") if isinstance(cand_body.get("options"), dict) else {}
+    if opts.get("temperature") is not None:
+        out["temperature"] = opts["temperature"]
+    if opts.get("top_p") is not None:
+        out["top_p"] = opts["top_p"]
+    if opts.get("num_predict") is not None:
+        out["max_tokens"] = int(opts["num_predict"])
+    if opts.get("stop") is not None:
+        out["stop"] = opts["stop"]
+    return out
+
+
+def _openai_chat_to_ollama_response(oai_body, real_model):
+    """Convert an OpenAI /v1/chat/completions JSON response (including llama.cpp timings) into Ollama /api/chat format."""
+    choices = oai_body.get("choices") or []
+    msg = (choices[0].get("message") if choices and isinstance(choices[0], dict) else None) or {}
+    usage = oai_body.get("usage") or {}
+    timings = oai_body.get("timings") or {}
+    eval_count = int(timings.get("predicted_n") or usage.get("completion_tokens") or 0)
+    pred_ms = float(timings.get("predicted_ms") or 0.0)
+    eval_ns = int(pred_ms * 1_000_000) if pred_ms > 0 else 0
+    return {
+        "model": real_model,
+        "message": {
+            "role": msg.get("role") or "assistant",
+            "content": msg.get("content") or "",
+            **({"tool_calls": msg["tool_calls"]} if msg.get("tool_calls") else {}),
+            **({"thinking": msg["reasoning_content"]} if msg.get("reasoning_content") else {}),
+        },
+        "done": True,
+        "eval_count": eval_count,
+        "eval_duration": eval_ns,
+    }
 
 
 def _extract_model_list(payload):
@@ -140,11 +184,26 @@ class RouterHandler(BaseHTTPRequestHandler):
         get_json = rt_attr("backend_get_json", backend_get_json)
         st = cls.state
 
-        def _fetch(bname, burl):
+        def _fetch(bname, binfo):
+            burl = binfo["url"]
+            engine = get_backend_engine(binfo)
             out = {}
             with st.state_lock:
                 is_offline = st.vram_online.get(bname) is False
             eff_timeout = min(timeout, 0.6) if is_offline else timeout
+            if engine == "llama.cpp":
+                v1 = get_json(burl, "/v1/models", timeout=eff_timeout, quiet=True)
+                if isinstance(v1, dict) and isinstance(v1.get("data"), list):
+                    m_list = [{"name": m.get("id")} for m in v1["data"] if isinstance(m, dict) and m.get("id")]
+                    synth = {"models": m_list}
+                    names = {m["name"] for m in m_list}
+                    record_installed_models(bname, names, state=st)
+                    for ep in endpoints:
+                        out[ep] = synth
+                else:
+                    for ep in endpoints:
+                        out[ep] = None
+                return bname, out
             for idx_ep, ep in enumerate(endpoints):
                 res = get_json(burl, ep, timeout=eff_timeout, quiet=True)
                 out[ep] = res
@@ -156,7 +215,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             return bname, out
 
         with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
-            futs = [pool.submit(_fetch, bname, binfo["url"]) for bname, binfo in enabled_items]
+            futs = [pool.submit(_fetch, bname, binfo) for bname, binfo in enabled_items]
             for fut in as_completed(futs):
                 try:
                     bname, data = fut.result()
@@ -412,20 +471,30 @@ class RouterHandler(BaseHTTPRequestHandler):
                 if idx > 0:
                     route_reason += f"+retry{idx}"
 
+                binfo_cur = (cfg.get("backends") or {}).get(bname) or {}
+                engine = get_backend_engine(binfo_cur)
+                bridge_llama_chat = (engine == "llama.cpp") and (path == "/api/chat")
+
                 real_model = (
                     maybe_promote_v1_baked_model(bname, base_real_model, default_opts, state=st)
-                    if path.startswith("/v1/")
+                    if (path.startswith("/v1/") and engine != "llama.cpp")
                     else base_real_model
                 )
                 cand_body = dict(body)
                 cand_body[model_key] = real_model
-                if path.startswith("/api/") and default_opts:
+                if path.startswith("/api/") and default_opts and engine != "llama.cpp":
                     opts = dict(default_opts)
                     if isinstance(body.get("options"), dict):
                         opts.update(body["options"])
                     cand_body["options"] = opts
 
-                forwarded_bytes = json.dumps(cand_body, ensure_ascii=False).encode("utf-8")
+                if bridge_llama_chat:
+                    upstream_path = "/v1/chat/completions"
+                    upstream_payload = _ollama_chat_to_openai_payload(cand_body, real_model)
+                    forwarded_bytes = json.dumps(upstream_payload, ensure_ascii=False).encode("utf-8")
+                else:
+                    upstream_path = self.path
+                    forwarded_bytes = json.dumps(cand_body, ensure_ascii=False).encode("utf-8")
                 conn = conn_fn(burl, timeout=CONNECT_TIMEOUT)
                 if idx == 0:
                     first_slot_held = False
@@ -434,7 +503,6 @@ class RouterHandler(BaseHTTPRequestHandler):
                 t_req = time.monotonic()
 
                 try:
-                    binfo_cur = (cfg.get("backends") or {}).get(bname) or {}
                     headers = {"Content-Type": "application/json", "Content-Length": str(len(forwarded_bytes))}
                     if binfo_cur.get("forward_auth") is True and "Authorization" in self.headers:
                         headers["Authorization"] = self.headers["Authorization"]
@@ -451,7 +519,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                         except OSError:
                             pass
                         conn.sock.settimeout(header_timeout)
-                    conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
+                    conn.request("POST", upstream_path, body=forwarded_bytes, headers=headers)
                     if not wait_upstream_or_client_disconnect(self.connection, conn.sock, header_timeout):
                         self.close_connection = True
                         self.log_message(
@@ -550,6 +618,49 @@ class RouterHandler(BaseHTTPRequestHandler):
                         headers_sent = True
                         if prefetched_err_body:
                             _write_client(prefetched_err_body)
+                    elif bridge_llama_chat and resp.status == 200 and not bool(cand_body.get("stream", True)):
+                        raw_oai = resp.read()
+                        oai_json = json.loads(raw_oai.decode("utf-8", errors="replace"))
+                        translated = json.dumps(
+                            _openai_chat_to_ollama_response(oai_json, real_model), ensure_ascii=False
+                        ).encode("utf-8")
+                        self.send_header("Content-Length", str(len(translated)))
+                        _end_client_headers()
+                        headers_sent = True
+                        _write_client(translated)
+                    elif bridge_llama_chat and resp.status == 200 and bool(cand_body.get("stream", True)):
+                        self.send_header("Transfer-Encoding", "chunked")
+                        _end_client_headers()
+                        headers_sent = True
+                        sse_buf = [""]
+
+                        def _translate_sse_chunk(raw_chunk):
+                            sse_buf[0] += raw_chunk.decode("utf-8", errors="replace")
+                            while "\n" in sse_buf[0]:
+                                line, sse_buf[0] = sse_buf[0].split("\n", 1)
+                                line = line.strip()
+                                if not line.startswith("data:"):
+                                    continue
+                                data_s = line[5:].strip()
+                                if data_s == "[DONE]":
+                                    done_line = (json.dumps({"model": real_model, "message": {"role": "assistant", "content": ""}, "done": True}) + "\n").encode("utf-8")
+                                    _write_client(f"{len(done_line):x}\r\n".encode("ascii") + done_line + b"\r\n", count_len=len(done_line))
+                                    continue
+                                try:
+                                    ev = json.loads(data_s)
+                                except Exception:
+                                    continue
+                                choices = ev.get("choices") or []
+                                delta = (choices[0].get("delta") if choices and isinstance(choices[0], dict) else None) or {}
+                                content_piece = delta.get("content") or ""
+                                if content_piece:
+                                    nd = (json.dumps({"model": real_model, "message": {"role": "assistant", "content": content_piece}, "done": False}, ensure_ascii=False) + "\n").encode("utf-8")
+                                    _write_client(f"{len(nd):x}\r\n".encode("ascii") + nd + b"\r\n", count_len=len(nd))
+
+                        if not relay_stream_with_disconnect_watch(resp, conn.sock, self.connection, _translate_sse_chunk):
+                            self.close_connection = True
+                            return
+                        _write_client(b"0\r\n\r\n", count_len=0)
                     elif expected_len is not None:
                         self.send_header("Content-Length", str(expected_len))
                         _end_client_headers()
@@ -583,8 +694,10 @@ class RouterHandler(BaseHTTPRequestHandler):
                         _write_client(b"0\r\n\r\n", count_len=0)
 
                     total_s = time.monotonic() - t_req
-                    is_stream_resp = (prefetched_err_body is None) and (
-                        expected_len is None or body.get("stream") is True
+                    is_stream_resp = (
+                        (prefetched_err_body is None)
+                        and (body.get("stream") is not False)
+                        and (expected_len is None or body.get("stream") is True)
                     )
                     if resp.status < 400:
                         binfo = (cfg.get("backends") or {}).get(bname) or {}

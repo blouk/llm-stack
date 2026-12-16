@@ -54,6 +54,15 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VALID_POOL_STRATEGIES = ("least-busy", "round-robin", "failover", "fastest", "smart")
 VALID_NODE_ROLES = ("parent", "child")
 VALID_ORCHESTRATION_MODES = ("parent-first", "offload")
+VALID_ENGINES = ("ollama", "llama.cpp")
+
+
+def get_backend_engine(binfo):
+    """Return normalized inference engine for a backend ('ollama' or 'llama.cpp')."""
+    raw = str((binfo or {}).get("engine") or "ollama").strip().lower()
+    if raw in ("llama.cpp", "llama-server", "llamacpp", "llama"):
+        return "llama.cpp"
+    return "ollama"
 
 
 def ensure_dirs():
@@ -215,9 +224,11 @@ __all__ = [
     "RUN_DIR",
     "RequestCancelled",
     "STACK_DIR",
+    "VALID_ENGINES",
     "VALID_NODE_ROLES",
     "VALID_ORCHESTRATION_MODES",
     "VALID_POOL_STRATEGIES",
+    "get_backend_engine",
     "_infer_expected_process",
     "_is_loopback_url",
     "_is_zombie_pid",

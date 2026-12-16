@@ -1,15 +1,19 @@
 """Node, role, pool, and Modelfile baked-context/batch registry commands."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import re
+import subprocess
 import sys
 import urllib.parse
 
 from .core import (
     CONFIG_PATH,
     NAME_RE,
+    VALID_ENGINES,
     VALID_POOL_STRATEGIES,
     baked_ctx_model_name,
     find_free_local_port,
+    get_backend_engine,
     get_node_role,
     get_orchestration_mode,
     get_parent_backend,
@@ -83,8 +87,21 @@ def cmd_node_list():
     probed_tags = {}
     if enabled_nodes:
         get_fn = _nodes_attr("http_get_json", http_get_json)
+
+        def _probe_models_count(binfo):
+            burl = binfo["url"].rstrip("/")
+            if get_backend_engine(binfo) == "llama.cpp":
+                v1 = get_fn(f"{burl}/v1/models")
+                if isinstance(v1, dict) and isinstance(v1.get("data"), list):
+                    return len(v1["data"])
+                return None
+            tags = get_fn(f"{burl}/api/tags")
+            if isinstance(tags, dict) and isinstance(tags.get("models"), list):
+                return len(tags["models"])
+            return None
+
         with ThreadPoolExecutor(max_workers=len(enabled_nodes)) as pool:
-            futs = {pool.submit(get_fn, f"{b['url'].rstrip('/')}/api/tags"): n for n, b in enabled_nodes}
+            futs = {pool.submit(_probe_models_count, b): n for n, b in enabled_nodes}
             for fut in as_completed(futs):
                 bn = futs[fut]
                 try:
@@ -94,13 +111,16 @@ def cmd_node_list():
     for name, binfo, nrole in ordered_nodes:
         enabled = is_enabled(binfo)
         btype = binfo.get("type", "http")
+        engine = get_backend_engine(binfo)
         url = binfo.get("url", "-")
         if enabled:
-            tags = probed_tags.get(name)
-            online = f"UP({len(tags.get('models', []))})" if tags is not None else "DOWN"
+            cnt = probed_tags.get(name)
+            online = f"UP({cnt})" if cnt is not None else "DOWN"
         else:
             online = "-"
         extra = f"ssh:{binfo.get('ssh_host')}:{binfo.get('remote_port', 11434)} " if btype == "ssh" else ""
+        if engine != "ollama":
+            extra += f"[{engine}] "
         disp_name = name if nrole == "parent" else (("└── " if name == child_names[-1] else "├── ") + name)
         print(
             f"{disp_name:18s} {nrole:7s} {'enabled' if enabled else 'disabled':9s} {btype:6s} {online:7s} "
@@ -127,6 +147,11 @@ def cmd_node_add(args):
     existing_binfo = backends.get(name)
     node_role = get_node_role(cfg, name, existing_binfo) if existing_binfo is not None else "child"
 
+    engine = str(getattr(args, "engine", None) or "ollama").strip().lower()
+    if engine not in VALID_ENGINES:
+        print(f"Error: invalid engine '{engine}'. Choose from: {', '.join(VALID_ENGINES)}")
+        sys.exit(1)
+
     if args.ssh:
         if args.ssh.strip().startswith("-"):
             print(f"Error: invalid SSH host '{args.ssh}' (must not start with '-').")
@@ -152,6 +177,8 @@ def cmd_node_add(args):
         }
         if args.ssh_port:
             entry["ssh_port"] = args.ssh_port
+        if engine != "ollama":
+            entry["engine"] = engine
     else:
         parsed = urllib.parse.urlparse(args.url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -164,18 +191,32 @@ def cmd_node_add(args):
             "url": args.url.rstrip("/"),
             "description": args.desc or f"Direct HTTP child worker ({args.url})",
         }
+        opt_ssh_host = (getattr(args, "ssh_host", None) or "").strip()
+        if opt_ssh_host:
+            if opt_ssh_host.startswith("-"):
+                print(f"Error: invalid --ssh-host '{opt_ssh_host}' (must not start with '-').")
+                sys.exit(1)
+            entry["ssh_host"] = opt_ssh_host
+            if args.ssh_port:
+                entry["ssh_port"] = args.ssh_port
+        if engine != "ollama":
+            entry["engine"] = engine
 
     if existing_binfo is not None:
         _nodes_attr("stop_backend", stop_backend)(name, existing_binfo)
     backends[name] = entry
     save_config(cfg)
-    print(f"Node '{name}' added to {cfg_path} -> {entry['url']}")
+    print(f"Node '{name}' added to {cfg_path} -> {entry['url']} (engine={engine})")
 
     r_up_fn = _nodes_attr("router_is_up", router_is_up)
     if r_up_fn(router_url(cfg)) or args.connect or getattr(args, "auto", False):
         if _nodes_attr("start_backend", start_backend)(name, entry):
-            tags = _nodes_attr("http_get_json", http_get_json)(f"{entry['url']}/api/tags")
-            models = [m["name"] for m in (tags or {}).get("models", [])]
+            if engine == "llama.cpp":
+                v1 = _nodes_attr("http_get_json", http_get_json)(f"{entry['url']}/v1/models")
+                models = [m["id"] for m in (v1 or {}).get("data", []) if isinstance(m, dict) and m.get("id")]
+            else:
+                tags = _nodes_attr("http_get_json", http_get_json)(f"{entry['url']}/api/tags")
+                models = [m["name"] for m in (tags or {}).get("models", [])]
             if models:
                 print(f"  Detected models on '{name}' : {', '.join(models)}")
                 print(f"  Available immediately via '{name}/{models[0]}'")
@@ -187,6 +228,145 @@ def cmd_node_add(args):
                     cmd_sync(types.SimpleNamespace(auto=True, dry_run=False, bench=False, replace=False))
                 else:
                     print("  Tip: run 'llm-stack sync --auto' to auto-configure roles, pools, num_ctx, and OpenCode.")
+
+
+def _resolve_ssh_hostname(ssh_host, ssh_port=None):
+    """Resolve the IP/hostname for an SSH alias via `ssh -G`."""
+    cmd = ["ssh", "-G"]
+    if ssh_port:
+        cmd += ["-p", str(int(ssh_port))]
+    cmd += ["--", ssh_host]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.lower().startswith("hostname "):
+                    return line.split(None, 1)[1].strip()
+    except Exception:
+        pass
+    return ssh_host.split("@")[-1]
+
+
+def _detect_local_ip_for_target(target_ip):
+    """Find the local source IP address used to reach target_ip on the LAN/VPN."""
+    try:
+        proc = subprocess.run(["ip", "-4", "route", "get", target_ip], capture_output=True, text=True, timeout=3)
+        if proc.returncode == 0:
+            m = re.search(r"\bsrc\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\b", proc.stdout)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def build_direct_lan_script(port, allow_ip=None, max_models=1, enable_vulkan=False):
+    """Build the remote shell setup script to expose Ollama on LAN with a strict firewall rule."""
+    env_lines = [
+        f"Environment=OLLAMA_HOST=0.0.0.0:{int(port)}",
+        "Environment=OLLAMA_FLASH_ATTENTION=1",
+        "Environment=OLLAMA_KV_CACHE_TYPE=q8_0",
+        "Environment=OLLAMA_KEEP_ALIVE=30m",
+        f"Environment=OLLAMA_MAX_LOADED_MODELS={int(max_models)}",
+    ]
+    if enable_vulkan:
+        env_lines.append("Environment=OLLAMA_VULKAN=1")
+    unit_body = "[Service]\\n" + "\\n".join(env_lines) + "\\n"
+    parts = [
+        "sudo mkdir -p /etc/systemd/system/ollama.service.d",
+        f"printf '{unit_body}' | sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf >/dev/null",
+        "sudo systemctl daemon-reload",
+        "sudo systemctl restart ollama",
+    ]
+    if allow_ip:
+        parts.append(
+            "if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -qi active; then "
+            f"sudo ufw allow from {allow_ip} to any port {int(port)} proto tcp; "
+            f"sudo ufw deny {int(port)}/tcp; "
+            "elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then "
+            f"sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"{allow_ip}\" port port=\"{int(port)}\" protocol=\"tcp\" accept' && "
+            "sudo firewall-cmd --reload; "
+            "else echo '[info] No active ufw/firewalld detected; ensure port "
+            f"{int(port)} is restricted to {allow_ip} on your LAN.'; fi"
+        )
+    return " && ".join(parts)
+
+
+def cmd_node_direct(args):
+    """Migrate an SSH-tunneled node to direct LAN HTTP with strict firewall filtering (keeping ssh_host for probes)."""
+    cfg = _nodes_attr("load_config", load_config)()
+    name = args.name.lower()
+    backends = cfg.get("backends", {})
+    if name not in backends:
+        print(f"Error: node '{name}' not found.")
+        sys.exit(1)
+    binfo = backends[name]
+    if binfo.get("type") == "local":
+        print(f"Error: '{name}' is the local backend; direct LAN migration applies to remote nodes only.")
+        sys.exit(1)
+
+    ssh_host = (binfo.get("ssh_host") or "").strip()
+    if not ssh_host and not args.ip:
+        print(f"Error: node '{name}' has no ssh_host configured. Pass --ip <lan-ip>.")
+        sys.exit(1)
+    if ssh_host.startswith("-"):
+        print(f"Error: invalid ssh_host '{ssh_host}'.")
+        sys.exit(1)
+
+    remote_port = int(args.port or binfo.get("remote_port") or 11434)
+    target_ip = (args.ip or _resolve_ssh_hostname(ssh_host, binfo.get("ssh_port"))).strip()
+    if not target_ip:
+        print(f"Error: could not resolve LAN IP for '{name}'. Pass --ip <lan-ip>.")
+        sys.exit(1)
+    allow_ip = (args.allow_ip or _detect_local_ip_for_target(target_ip) or "").strip()
+
+    desc_low = str(binfo.get("description") or "").lower()
+    enable_vulkan = bool(getattr(args, "vulkan", False)) or any(
+        tok in desc_low for tok in ("amd", "radeon", "rx ", "hawkpoint", "rdna", "vulkan")
+    )
+    is_constrained = binfo.get("vram_constrained", True) is not False or int(binfo.get("max_concurrency", 1)) <= 1
+    max_models = 1 if is_constrained else max(2, int(binfo.get("max_concurrency", 2)))
+    new_url = f"http://{target_ip}:{remote_port}"
+    remote_script = build_direct_lan_script(
+        remote_port, allow_ip=allow_ip or None, max_models=max_models, enable_vulkan=enable_vulkan
+    )
+
+    print(f"=== DIRECT LAN HTTP MIGRATION ({name}) ===")
+    print(f"  Target URL    : {new_url}")
+    print(f"  Firewall allow: {allow_ip or '(auto-detect unavailable; set --allow-ip)'}")
+    print(f"  AMD Vulkan    : {'enabled (OLLAMA_VULKAN=1)' if enable_vulkan else 'auto'}")
+    print(f"  SSH probing   : preserved (ssh_host={ssh_host or 'none'})")
+
+    if getattr(args, "dry_run", False):
+        print(f"\n[dry-run] Remote setup command:\n  {remote_script}")
+        print(f"[dry-run] Would update '{name}' in config.json -> type=http, url={new_url}")
+        return True
+
+    if ssh_host and not getattr(args, "skip_remote", False):
+        cmd = ["ssh", "-t"]
+        if binfo.get("ssh_port"):
+            cmd += ["-p", str(int(binfo["ssh_port"]))]
+        cmd += ["--", ssh_host, remote_script]
+        print(f"\n[{name}] Configuring remote Ollama + firewall on {ssh_host} (sudo password may be requested)...")
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            print(f"[{name}] ERROR: remote setup failed (exit {proc.returncode}). Config not modified.")
+            sys.exit(1)
+
+    if binfo.get("type") == "ssh":
+        _nodes_attr("stop_backend", stop_backend)(name, binfo)
+
+    binfo["type"] = "http"
+    binfo["url"] = new_url
+    binfo.pop("local_port", None)
+    if ssh_host:
+        binfo["ssh_host"] = ssh_host
+    save_config(cfg)
+
+    check_ep = f"{new_url}/v1/models" if get_backend_engine(binfo) == "llama.cpp" else f"{new_url}/api/version"
+    up = _nodes_attr("http_is_up", http_is_up)(check_ep, timeout=3.0)
+    print(f"\n[{name}] Switched to direct LAN HTTP -> {new_url} ({'REACHABLE' if up else 'NOT YET REACHABLE — check firewall/IP'})")
+    return True
 
 
 def cmd_node_remove(args):
@@ -439,6 +619,9 @@ def cmd_model_sync_ctx(args):
             print(f"[skip] {rname}: no model configured")
             continue
         burl = binfo["url"].rstrip("/")
+        if get_backend_engine(binfo) == "llama.cpp":
+            print(f"[ok]   {rname:16s} -> {bname}:{base_model} (llama.cpp server manages num_ctx natively)")
+            continue
         if bname in offline_backends:
             print(f"[skip] {rname} ({bname}:{base_model}): backend offline")
             continue

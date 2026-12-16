@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 
-from ..core import http_get_json, is_enabled, normalize_model_name
+from ..core import get_backend_engine, http_get_json, is_enabled, normalize_model_name
 from ..model_catalog import parse_param_size_b
 
 REVIEW_LENSES = [
@@ -65,6 +65,11 @@ def _probe_online_backends(cfg):
         burl = (binfo.get("url") or "").rstrip("/")
         if not burl:
             return name, None
+        if get_backend_engine(binfo) == "llama.cpp":
+            v1 = get_fn(f"{burl}/v1/models", timeout=2.0)
+            if isinstance(v1, dict) and isinstance(v1.get("data"), list):
+                return name, {"models": [{"name": m["id"]} for m in v1["data"] if isinstance(m, dict) and m.get("id")]}
+            return name, None
         return name, get_fn(f"{burl}/api/tags", timeout=2.0)
 
     enabled_items = [(n, b) for n, b in backends.items() if is_enabled(b)]
@@ -100,7 +105,16 @@ def _probe_warm_vram_models(cfg, online_names):
     get_fn = _rev_attr("http_get_json", http_get_json)
 
     def _probe_ps(name, binfo):
-        ps = get_fn(f"{binfo['url'].rstrip('/')}/api/ps", timeout=1.0)
+        burl = binfo["url"].rstrip("/")
+        if get_backend_engine(binfo) == "llama.cpp":
+            v1 = get_fn(f"{burl}/v1/models", timeout=1.0)
+            names = {
+                normalize_model_name(m.get("id", ""))
+                for m in ((v1 or {}).get("data") or [])
+                if isinstance(m, dict) and m.get("id")
+            }
+            return name, names
+        ps = get_fn(f"{burl}/api/ps", timeout=1.0)
         names = {normalize_model_name(m.get("name", "")) for m in (ps or {}).get("models", []) if m.get("name")}
         return name, names
 
