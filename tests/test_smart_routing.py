@@ -566,6 +566,228 @@ class TestArchitecturalRoutingEnhancements(unittest.TestCase):
                 c2 = router.load_config()
                 self.assertEqual(c2["default_backend"], "b22")
 
+    def test_non_streaming_metric_does_not_poison_ttft_and_per_model_metrics_isolate_models(self):
+        # Fast 7B streaming request on lou
+        router._record_metric(
+            "lou", 200, 2.5, ttft_s=0.3, model="qwen2.5-coder:7b-8k",
+            path="/v1/chat/completions", resp_bytes=1200, is_stream=True,
+        )
+        # Slow non-streaming 30B review chunk on the same backend
+        router._record_metric(
+            "lou", 200, 45.0, ttft_s=45.0, model="qwen3-coder:30b-16k",
+            path="/api/chat", resp_bytes=500, is_stream=False,
+        )
+        # Aggregate backend TTFT must remain 0.3s (unpoisoned by stream:false generation time)
+        _, _, agg = router._backend_runtime_stats("lou")
+        self.assertAlmostEqual(agg["ema_ttft_s"], 0.3)
+
+        # Per-model speed cost isolates fast 7B from slow 30B on the same host
+        with router._state_lock:
+            fast_cost = router._candidate_speed_cost("lou", "qwen2.5-coder:7b-8k")
+            slow_cost = router._candidate_speed_cost("lou", "qwen3-coder:30b-16k")
+        self.assertLess(fast_cost, 1.0)
+        self.assertGreaterEqual(slow_cost, 10.0)
+
+    def test_failover_spills_to_idle_backup_when_primary_saturated(self):
+        cfg = {
+            "default_backend": "local",
+            "backends": {
+                "local": {"url": "http://127.0.0.1:11434", "enabled": True, "max_concurrency": 1},
+                "lou": {"url": "http://127.0.0.1:11435", "enabled": True, "max_concurrency": 1},
+            },
+            "roles": {
+                "r1": {"backend": "local", "model": "qwen3:8b-16k", "options": {"num_ctx": 16384}},
+                "r2": {"backend": "lou", "model": "qwen3-coder:30b-16k", "options": {"num_ctx": 16384}},
+            },
+            "pools": {
+                "auto-agent": {"strategy": "failover", "targets": ["r1", "r2"]},
+            },
+        }
+        c_idle, _, _, _, _ = router.resolve_candidates_detailed(cfg, "auto-agent")
+        self.assertEqual([c[0] for c in c_idle], ["local", "lou"])
+
+        router._acquire_backend("local")
+        try:
+            c_sat, _, reasons, _, _ = router.resolve_candidates_detailed(cfg, "auto-agent")
+            self.assertEqual([c[0] for c in c_sat], ["lou", "local"])
+            self.assertIn("busy", reasons[("local", "qwen3:8b-16k")])
+        finally:
+            router._release_backend("local")
+
+    def test_french_deep_intent_routes_to_deep_tier(self):
+        req_info = router._inspect_request(
+            {"messages": [{"role": "user", "content": "Fais une revue de sécurité et conception réseau"}]}
+        )
+        self.assertEqual(req_info["intent"], "deep")
+
+    def test_http_400_no_tool_support_fails_over_and_auth_header_not_leaked_by_default(self):
+        received_auth = {}
+
+        class NoToolsA(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                received_auth["a"] = self.headers.get("Authorization")
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                data = json.dumps({"error": "model does not support tools"}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        class ToolsOkB(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                received_auth["b"] = self.headers.get("Authorization")
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                data = json.dumps({"choices": [{"message": {"content": "ok-from-b"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv_a = ThreadingHTTPServer(("127.0.0.1", 0), NoToolsA)
+        srv_b = ThreadingHTTPServer(("127.0.0.1", 0), ToolsOkB)
+        r_srv = router._RouterServer(("127.0.0.1", 0), router.RouterHandler)
+        cfg = {
+            "default_backend": "a",
+            "backends": {
+                "a": {"url": f"http://127.0.0.1:{srv_a.server_address[1]}", "enabled": True},
+                "b": {"url": f"http://127.0.0.1:{srv_b.server_address[1]}", "enabled": True, "forward_auth": True},
+            },
+            "roles": {
+                "ra": {"backend": "a", "model": "m:7b", "options": {"num_ctx": 16384}},
+                "rb": {"backend": "b", "model": "m:7b", "options": {"num_ctx": 16384}},
+            },
+            "pools": {
+                "p-tools": {"strategy": "failover", "targets": ["ra", "rb"]},
+            },
+        }
+        for s in (srv_a, srv_b, r_srv):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+        try:
+            import http.client
+
+            with mock.patch.object(router, "load_config", return_value=cfg):
+                conn = http.client.HTTPConnection("127.0.0.1", r_srv.server_address[1], timeout=5)
+                payload = json.dumps({
+                    "model": "p-tools",
+                    "messages": [{"role": "user", "content": "call tool"}],
+                    "tools": [{"type": "function", "function": {"name": "read", "parameters": {}}}],
+                }).encode()
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=payload,
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer super-secret"},
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode())
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("X-LLM-Backend"), "b")
+            self.assertEqual(body["choices"][0]["message"]["content"], "ok-from-b")
+            # Backend A lacks forward_auth -> must NOT receive Authorization header; Backend B opted in -> receives it
+            self.assertIsNone(received_auth["a"])
+            self.assertEqual(received_auth["b"], "Bearer super-secret")
+        finally:
+            for s in (r_srv, srv_a, srv_b):
+                s.shutdown()
+                s.server_close()
+
+    def test_ssh_watchdog_recycles_wedged_tunnel_and_poller_refreshes_tags(self):
+        binfo = {"type": "ssh", "ssh_host": "nwi", "local_port": 11436, "remote_port": 11434, "url": "http://127.0.0.1:11436", "enabled": True}
+        router._vram_online["nwi"] = False
+        router._vram_fail_counts["nwi"] = 6
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 9999
+
+        with mock.patch.object(router, "read_pidfile_alive", return_value=4242), \
+             mock.patch("os.kill") as m_kill, \
+             mock.patch("time.sleep"), \
+             mock.patch.object(router.subprocess, "Popen", return_value=fake_proc) as m_popen:
+            restarted = router._ensure_ssh_tunnel("nwi", binfo)
+        self.assertTrue(restarted)
+        self.assertTrue(m_kill.called)
+        self.assertEqual(m_popen.call_count, 1)
+
+        # Periodic /api/tags refresh discovers newly baked models when TAGS_REFRESH_INTERVAL expires
+        cfg = {"backends": {"nwi": binfo}}
+        router._installed_models["nwi"] = {"qwen3:8b:latest"}
+        router._vram_online["nwi"] = True
+        router._tags_refreshed_at["nwi"] = 0.0
+
+        def fake_get(url, path, timeout=1.5, quiet=False):
+            if path == "/api/ps":
+                return {"models": []}
+            return {"models": [{"name": "qwen3:8b:latest"}, {"name": "qwen3:8b-16k"}]}
+
+        with mock.patch.object(router, "backend_get_json", side_effect=fake_get):
+            router._poll_vram_once(cfg)
+        self.assertIn("qwen3:8b-16k", router._installed_models["nwi"])
+
+    def test_multimodal_image_request_routes_to_vision_model_while_text_stays_resident(self):
+        from llm_stack import autoconfig
+
+        cfg_auto = {
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True, "url": "http://127.0.0.1:11434"},
+            }
+        }
+        reports = {
+            "local": {
+                "hw": {"gpu": "RTX 3060 Ti", "vram_gb": 8.0, "ram_gb": 16.0, "gpu_vendor": "nvidia"},
+                "models": [
+                    {"name": "qwen3:8b-16k", "size_gb": 4.9, "params_b": 8.2, "has_tools": True, "has_vision": False, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                    {"name": "qwen2.5vl:7b", "size_gb": 5.5, "params_b": 7.6, "has_tools": True, "has_vision": True, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            }
+        }
+        roles, pools, b_upd, _ = autoconfig.build_recommended_config(cfg_auto, reports, zero_swap=True)
+        self.assertIn("chat-general", roles)
+        self.assertIn("local-vision", roles)
+        self.assertIn("local-vision", pools["auto"]["targets"])
+
+        full_cfg = {
+            "default_backend": "local",
+            "backends": {"local": {**cfg_auto["backends"]["local"], **b_upd["local"]}},
+            "roles": roles,
+            "pools": pools,
+        }
+        oc_models = opencode._build_opencode_models(full_cfg, online_backends={"local"})
+        self.assertEqual(oc_models["auto"]["modalities"]["input"], ["text", "image"])
+
+        # 1. Text-only request must stay on resident chat-general (qwen3:8b-16k), NOT swap to local-vision
+        text_req = router._inspect_request({"messages": [{"role": "user", "content": "Explain Python GIL"}]})
+        self.assertFalse(text_req["has_images"])
+        c_txt, _, r_txt, _, _ = router.resolve_candidates_detailed(full_cfg, "auto", req_info=text_req)
+        self.assertEqual(c_txt[0][2], "qwen3:8b-16k")
+        self.assertIn("vision-standby", r_txt[("local", "qwen2.5vl:7b")])
+
+        # 2. Multimodal OpenAI image_url request must hard-route to qwen2.5vl:7b
+        img_req = router._inspect_request(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "What error is in this screenshot?"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                        ],
+                    }
+                ]
+            }
+        )
+        self.assertTrue(img_req["has_images"])
+        c_img, _, r_img, _, _ = router.resolve_candidates_detailed(full_cfg, "auto", req_info=img_req)
+        self.assertEqual(c_img[0][2], "qwen2.5vl:7b")
+        self.assertIn("vision", r_img[("local", "qwen2.5vl:7b")])
+
 
 if __name__ == "__main__":
     unittest.main()

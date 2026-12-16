@@ -51,44 +51,50 @@ def _run_static_analysis(items):
                         proc = subp.run(["bash", "-n", full_path], capture_output=True, text=True, timeout=10)
                         if proc.returncode != 0:
                             for line in (proc.stderr or proc.stdout).strip().splitlines()[:3]:
+                                m_ln = re.search(r":\s*line\s+(\d+):", line)
+                                ln_no = int(m_ln.group(1)) if m_ln else 1
                                 by_file.setdefault(name, []).append(
-                                    f"- **{name}** (Line 1): [CRITICAL] Shell syntax error: {line}"
+                                    f"- **{name}** (Line {ln_no}): [CRITICAL] Shell syntax error: {line}"
                                 )
                     except Exception:
                         pass
 
     if py_paths and shutil_mod.which("ruff"):
         path_to_label = {fp: lbl for lbl, fp in py_paths}
-        try:
-            proc = subp.run(
-                ["ruff", "check", "--output-format=concise", "--no-fix"] + [fp for _, fp in py_paths],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            for line in proc.stdout.splitlines():
-                m = re.match(r"^(.+?):(\d+):\d+:\s*([A-Z]+\d+)\s+(.+)$", line.strip())
-                if m:
-                    fp, ln, code, desc = m.groups()
-                    lbl = path_to_label.get(os.path.abspath(fp), fp)
-                    sev = "CRITICAL" if code.startswith(("E9", "F82", "F81")) else "IMPORTANT"
-                    by_file.setdefault(lbl, []).append(f"- **{lbl}** (Line {ln}): [{sev}] [ruff {code}] {desc}")
-        except Exception:
-            pass
+        for i in range(0, len(py_paths), 100):
+            batch = [fp for _, fp in py_paths[i : i + 100]]
+            try:
+                proc = subp.run(
+                    ["ruff", "check", "--output-format=concise", "--no-fix"] + batch,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                for line in proc.stdout.splitlines():
+                    m = re.match(r"^(.+?):(\d+):\d+:\s*([A-Z]+\d+)\s+(.+)$", line.strip())
+                    if m:
+                        fp, ln, code, desc = m.groups()
+                        lbl = path_to_label.get(os.path.abspath(fp), fp)
+                        sev = "CRITICAL" if code.startswith(("E9", "F82", "F81")) else "IMPORTANT"
+                        by_file.setdefault(lbl, []).append(f"- **{lbl}** (Line {ln}): [{sev}] [ruff {code}] {desc}")
+            except Exception:
+                pass
 
     if sh_paths and shutil_mod.which("shellcheck"):
         path_to_label = {fp: lbl for lbl, fp in sh_paths}
-        try:
-            proc = subp.run(["shellcheck", "-f", "gcc"] + [fp for _, fp in sh_paths], capture_output=True, text=True, timeout=20)
-            for line in proc.stdout.splitlines():
-                m = re.match(r"^(.+?):(\d+):\d+:\s*(error|warning|note):\s*(.+)$", line.strip())
-                if m and m.group(3) != "note":
-                    fp, ln, level, desc = m.groups()
-                    lbl = path_to_label.get(os.path.abspath(fp), fp)
-                    sev = "CRITICAL" if level == "error" else "IMPORTANT"
-                    by_file.setdefault(lbl, []).append(f"- **{lbl}** (Line {ln}): [{sev}] [shellcheck] {desc}")
-        except Exception:
-            pass
+        for i in range(0, len(sh_paths), 100):
+            batch = [fp for _, fp in sh_paths[i : i + 100]]
+            try:
+                proc = subp.run(["shellcheck", "-f", "gcc"] + batch, capture_output=True, text=True, timeout=20)
+                for line in proc.stdout.splitlines():
+                    m = re.match(r"^(.+?):(\d+):\d+:\s*(error|warning|note):\s*(.+)$", line.strip())
+                    if m and m.group(3) != "note":
+                        fp, ln, level, desc = m.groups()
+                        lbl = path_to_label.get(os.path.abspath(fp), fp)
+                        sev = "CRITICAL" if level == "error" else "IMPORTANT"
+                        by_file.setdefault(lbl, []).append(f"- **{lbl}** (Line {ln}): [{sev}] [shellcheck] {desc}")
+            except Exception:
+                pass
 
     return by_file
 

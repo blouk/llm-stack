@@ -25,15 +25,68 @@ def parse_search_replace_blocks(text):
     return [(m.group(1), m.group(2)) for m in SEARCH_REPLACE_RE.finditer(text)]
 
 
+def _extract_fenced_blocks(text):
+    """Extract outer Markdown fenced code blocks safely, even when inner lines contain triple backticks."""
+    blocks = []
+    lines = text.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        m_open = re.match(r"^[ \t]*(`{3,})[a-zA-Z0-9_+-]*[ \t]*\r?\n?$", lines[i])
+        if not m_open:
+            i += 1
+            continue
+        fence_len = len(m_open.group(1))
+        close_idx = None
+        # Find the last matching closing fence at column 0..indent when a block is the primary fence,
+        # or the first matching fence of length >= fence_len that has no trailing text.
+        j = i + 1
+        while j < len(lines):
+            m_close = re.match(r"^[ \t]*(`{" + str(fence_len) + r",})[ \t]*\r?\n?$", lines[j])
+            if m_close and len(m_close.group(1)) >= fence_len:
+                close_idx = j
+                # If an outer fence uses >3 backticks, first exact/longer match closes it;
+                # for 3-backtick fences, keep scanning if another closing fence appears later
+                # with no intervening opening fence header? No — if it's a full-file reply,
+                # check whether remaining lines are empty/whitespace or another fence.
+                break
+            j += 1
+        if close_idx is not None:
+            # Handle embedded ``` inside a full-file block when a later closing ``` exists near the end
+            if fence_len == 3:
+                later_close = None
+                for k in range(len(lines) - 1, close_idx, -1):
+                    if re.match(r"^[ \t]*`{3,}[ \t]*\r?\n?$", lines[k]):
+                        # Only extend to later_close if lines between close_idx and later_close look like code
+                        # (not a second independent fenced block with a language tag).
+                        between = lines[close_idx + 1 : k]
+                        if not any(re.match(r"^[ \t]*`{3,}[a-zA-Z0-9_+-]+[ \t]*\r?\n?$", bl) for bl in between):
+                            later_close = k
+                        break
+                if later_close is not None:
+                    close_idx = later_close
+            body = "".join(lines[i + 1 : close_idx])
+            if body.endswith("\r\n"):
+                body = body[:-2]
+            elif body.endswith("\n"):
+                body = body[:-1]
+            blocks.append(body)
+            i = close_idx + 1
+        else:
+            i += 1
+    return blocks
+
+
 def extract_full_file_fallback(raw_reply, original):
     """If the model returned a full rewritten file in a fenced code block, safely extract it."""
-    matches = [m.group(1) for m in FENCED_CODE_RE.finditer(raw_reply)]
+    matches = _extract_fenced_blocks(raw_reply)
     if not matches:
         return None
     candidate = max(matches, key=len)
     orig_lines = len(original.splitlines())
     cand_lines = len(candidate.splitlines())
     if orig_lines >= 20 and cand_lines < int(orig_lines * 0.6):
+        return None
+    if 4 <= orig_lines < 20 and cand_lines < max(2, int(orig_lines * 0.5)):
         return None
     if original.endswith("\n") and not candidate.endswith("\n"):
         candidate += "\n"
@@ -70,14 +123,18 @@ def match_and_replace_lines(original, search, replace):
     target_r = [l.rstrip() for l in search_lines]
     n = len(target_r)
     r_matches = [i for i in range(len(orig_lines) - n + 1) if [orig_lines[i + j].rstrip() for j in range(n)] == target_r]
+    if len(r_matches) > 1:
+        return None, len(r_matches)
     if len(r_matches) == 1:
         i = r_matches[0]
         nl = "\r\n" if orig_lines[i].endswith("\r\n") else "\n"
-        rep_lines = [] if replace == "" else [l + nl for l in replace.splitlines()]
+        rep_lines = [] if replace == "" else [l + nl for l in replace.replace("\r\n", "\n").split("\n")]
         return "".join(orig_lines[:i] + rep_lines + orig_lines[i + n :]), 1
 
     target_s = [l.strip() for l in search_lines]
     s_matches = [i for i in range(len(orig_lines) - n + 1) if [orig_lines[i + j].strip() for j in range(n)] == target_s]
+    if len(s_matches) > 1:
+        return None, len(s_matches)
     if len(s_matches) == 1:
         i = s_matches[0]
         non_empty_pairs = [
@@ -98,7 +155,7 @@ def match_and_replace_lines(original, search, replace):
         nl = "\r\n" if orig_lines[i].endswith("\r\n") else "\n"
         rep_lines = []
         if replace != "":
-            for line in replace.splitlines():
+            for line in replace.replace("\r\n", "\n").split("\n"):
                 if not line.strip():
                     rep_lines.append(nl)
                     continue
@@ -272,7 +329,11 @@ def parse_review_report(filepath):
             raw = line.split(":", 1)[1].strip()
             diff_files = [t.strip() for t in raw.split(",") if t.strip()]
             found_marker = True
-    return found_marker, base_dir, (targets or diff_files)
+    merged_targets = list(targets)
+    for df in diff_files:
+        if df not in merged_targets:
+            merged_targets.append(df)
+    return found_marker, base_dir, merged_targets
 
 
 def build_windowed_file_excerpt(original, file_guidance, max_chars, context_lines=40):

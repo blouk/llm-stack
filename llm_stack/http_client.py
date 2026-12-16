@@ -107,14 +107,6 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
                 s.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            try:
-                s.close()
-            except OSError:
-                pass
-        try:
-            conn.close()
-        except Exception:
-            pass
 
     def _cancel_watcher():
         while not done_event.is_set():
@@ -196,4 +188,5 @@ def http_post_json(url, payload, timeout=300.0, cancel_event=None):
             conn.close()
         except Exception:
             pass
-        watcher.join(timeout=0.2)
+        if cancel_event.is_set():
+            watcher.join(timeout=0.2)

@@ -16,6 +16,7 @@ def default_opencode_permissions():
             "llm-stack status*": "allow",
             "llm-stack stats*": "allow",
             "llm-stack review*": "allow",
+            "llm-stack review*--save*": "ask",
             "git push*": "deny",
         },
     }

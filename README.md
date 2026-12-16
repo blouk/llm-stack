@@ -167,12 +167,12 @@ The router also runs a background SSH watchdog (configurable via `LLM_STACK_WATC
 | Group | Commands |
 | --- | --- |
 | **Lifecycle** | `start`, `stop`, `restart`, `status`, `stats [-n N] [--json]`, `mode [parent-first\|offload]`, `doctor [--fix]`, `logs`, `warmup`, `test` |
-| **Auto & Sync** | `auto [--apply] [--replace] [--multi-model] [--bench]`, `sync [--auto] [--hybrid\|--local-primary] [--dry-run]` |
+| **Auto & Sync** | `auto [--apply] [--replace] [--multi-model] [--bench]`, `sync [--auto] [--hybrid\|--local-primary] [--dry-run]`, `upgrade [--check\|--yes] [--prune] [--node N]` |
 | **Nodes** | `node list`, `node add <name> (--ssh <host> \| --url <http>) [--auto]`, `node enable\|disable\|remove <name>` |
 | **Roles** | `role list`, `role add <role> <node> <model> [--ctx N]`, `role remove <role>` |
 | **Pools** | `pool list`, `pool add <pool> <targets...> [--strategy smart\|least-busy\|fastest\|failover\|round-robin]`, `pool remove <pool>` |
 | **Models** | `model list`, `model sync-ctx [--role R] [--dry-run] [--update-config]` |
-| **OpenCode** | `opencode init\|sync [--hybrid\|--local-primary\|--reset-permissions] [--dry-run]`, `opencode status`, `opencode wrapper` |
+| **OpenCode** | `opencode init\|sync [--hybrid\|--local-primary\|--reset-permissions] [--dry-run]`, `opencode prepare\|launch`, `opencode status`, `opencode wrapper` |
 | **Workflows** | `ask [role\|pool] <prompt>` (or stdin), `review [file\|dir\|branch\|commit] [--fast\|--deep\|--synth-role R]`, `fix [paths\|report]`, `delegate <task>` |
 
 ---

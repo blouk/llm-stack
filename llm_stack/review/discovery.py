@@ -62,7 +62,10 @@ def _probe_online_backends(cfg):
     get_fn = _rev_attr("http_get_json", http_get_json)
 
     def _probe(name, binfo):
-        return name, get_fn(f"{binfo['url']}/api/tags", timeout=2.0)
+        burl = (binfo.get("url") or "").rstrip("/")
+        if not burl:
+            return name, None
+        return name, get_fn(f"{burl}/api/tags", timeout=2.0)
 
     enabled_items = [(n, b) for n, b in backends.items() if is_enabled(b)]
     if not enabled_items:
@@ -71,9 +74,17 @@ def _probe_online_backends(cfg):
     with ThreadPoolExecutor(max_workers=len(enabled_items)) as pool:
         futs = [pool.submit(_probe, n, b) for n, b in enabled_items]
         for fut in as_completed(futs):
-            name, tags = fut.result()
-            if tags is not None:
-                online[name] = [m["name"] for m in tags.get("models", [])]
+            try:
+                name, tags = fut.result()
+            except Exception:
+                continue
+            if isinstance(tags, dict):
+                raw_models = tags.get("models")
+                online[name] = [
+                    m["name"]
+                    for m in (raw_models if isinstance(raw_models, list) else [])
+                    if isinstance(m, dict) and m.get("name")
+                ]
             else:
                 print(f"[skip] Node '{name}' offline (ignored)")
     return online

@@ -1,5 +1,6 @@
 """Unit tests for llm_stack.review (chunking, AST outlines, static pre-pass, ground truth, straggler rescue)."""
 
+import os
 import socket
 import tempfile
 import threading
@@ -704,35 +705,19 @@ class TestReviewStragglerRescue(unittest.TestCase):
             raw=False, no_synth=False, synth_role=None, no_static=True,
             think=False, save=None, fast=False,
         )
-        orig_open = open
-        written = {}
-
-        class _CaptureWrite:
-            def __init__(self, path):
-                self._path = path
-                self._buf = []
-
-            def write(self, data):
-                self._buf.append(data)
-                return len(data)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                written[self._path] = "".join(self._buf)
-
-        def safe_open(path, mode="r", *a, **kw):
-            return _CaptureWrite(path) if "w" in mode else orig_open(path, mode, *a, **kw)
-
-        with mock.patch.object(review, "http_is_up", return_value=True), \
-             mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
-             mock.patch.object(review, "http_post_json", side_effect=fake_post), \
-             mock.patch("builtins.open", side_effect=safe_open):
-            review.cmd_review(args)
+        with tempfile.TemporaryDirectory() as td:
+            from llm_stack.review import runner as review_runner
+            with mock.patch.object(review, "http_is_up", return_value=True), \
+                 mock.patch.object(review, "_discover_reviewers", return_value=fake_reviewers), \
+                 mock.patch.object(review, "http_post_json", side_effect=fake_post), \
+                 mock.patch.object(review_runner, "RUN_DIR", td):
+                review.cmd_review(args)
+            saved_path = os.path.join(td, "last-review.md")
+            self.assertTrue(os.path.isfile(saved_path))
+            with open(saved_path, "r", encoding="utf-8") as f:
+                saved_reports = f.read()
 
         self.assertEqual(synth_calls, [])
-        saved_reports = "\n".join(written.values())
         self.assertIn("No concrete bugs were found.", saved_reports)
 
     def test_synthesis_forwards_only_non_clean_chunks_without_checked_preamble(self):

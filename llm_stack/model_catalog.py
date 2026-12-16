@@ -14,6 +14,34 @@ _TOOL_CAPABLE_FAMILIES = (
     "ministral",
 )
 
+_ULTRA_LOW_QUANT_RE = re.compile(r"(?:^|[^a-z0-9])(iq1\w*|iq2\w*|iq3_xxs|iq3_xs|q2_k\w*|q2_[0-9]|q3_k_s)(?:$|[^a-z0-9])", re.IGNORECASE)
+_BORDERLINE_QUANT_RE = re.compile(r"(?:^|[^a-z0-9])(iq3_[sm]|iq3|q3_k_[ml]|q3_[0-9])(?:$|[^a-z0-9])", re.IGNORECASE)
+_MOE_MODEL_RE = re.compile(
+    r"(?:a[0-9]+(?:\.[0-9]+)?b\b|\bmoe\b|mixtral|glm-?4(?:\.\d+)?-?flash|qwen3(?:-coder)?:30b|deepseek-v[23])",
+    re.IGNORECASE,
+)
+
+
+def parse_quant_quality(quant="", model_name=""):
+    """
+    Score quantization fidelity for coding and tool-calling reliability:
+      2 = 4-bit+ (Q4_K_M, Q5, Q6, Q8, FP16, or standard Ollama Q4_K_M default)
+      1 = 3-bit medium/large (Q3_K_M, IQ3_M)
+      0 = ultra-low sub-3.5-bit (IQ1, IQ2, IQ3_XXS, IQ3_XS, Q2_K, Q3_K_S) — degrades syntax & JSON tool schemas
+    """
+    combined = f"{quant or ''} {model_name or ''}"
+    if _ULTRA_LOW_QUANT_RE.search(combined):
+        return 0
+    if _BORDERLINE_QUANT_RE.search(combined):
+        return 1
+    return 2
+
+
+def is_moe_model(model_name="", family=""):
+    """Return True if a model is a sparse Mixture-of-Experts architecture (fast active-param decode on RAM/CPU)."""
+    combined = f"{model_name or ''} {family or ''}"
+    return bool(_MOE_MODEL_RE.search(combined))
+
 
 def split_model_tag(name):
     """Split an Ollama/OCI model reference into (repo, tag_or_None), preserving registry host ports."""
@@ -34,15 +62,35 @@ def normalize_model_name(name):
     return f"{repo}:{tag}" if tag else f"{repo}:latest"
 
 
+def _is_bare_ctx_number(num_str):
+    """Return True if a 4+ digit bare suffix looks like a context window (not a YYMM/MMDD date tag)."""
+    try:
+        val = int(num_str)
+    except ValueError:
+        return False
+    return val >= 4096 and (val % 512 == 0 or val % 1000 == 0)
+
+
 def _strip_baked_ctx_from_tag(tag):
-    """Remove an existing baked context suffix (e.g. '-16k', '-12000', or bare '16k') from a tag."""
+    """Remove an existing baked context suffix (e.g. '-16k', '-ctx16k', '-12000', or bare '16k') from a tag."""
     low = (tag or "").strip()
     if not low:
         return "latest"
-    if re.fullmatch(r"(?:\d+k|\d{4,})", low, re.IGNORECASE):
+    if re.fullmatch(r"(?:ctx)?\d+k", low, re.IGNORECASE):
         return "latest"
-    cleaned = re.sub(r"-(?:\d+k|\d{4,})$", "", low, flags=re.IGNORECASE)
-    return cleaned or "latest"
+    m_bare = re.fullmatch(r"(?:ctx)?(\d{4,})", low, re.IGNORECASE)
+    if m_bare and (low.lower().startswith("ctx") or _is_bare_ctx_number(m_bare.group(1))):
+        return "latest"
+    cleaned = re.sub(r"-(?:ctx)?\d+k$", "", low, flags=re.IGNORECASE)
+    if cleaned != low:
+        return cleaned or "latest"
+    m_ctx_num = re.search(r"-ctx(\d{4,})$", low, flags=re.IGNORECASE)
+    if m_ctx_num:
+        return low[: m_ctx_num.start()] or "latest"
+    m_num = re.search(r"-(\d{4,})$", low)
+    if m_num and _is_bare_ctx_number(m_num.group(1)):
+        return low[: m_num.start()] or "latest"
+    return low or "latest"
 
 
 def base_model_key(name):
@@ -67,11 +115,15 @@ def baked_ctx_model_name(base_model, ctx):
 
 
 def try_parse_param_size_b(param_str="", model_name=""):
-    """Extract parameter count in billions (e.g. '8.2B' -> 8.2, 'glm-4.7-flash' -> 30.0), or None if unknown."""
+    """Extract parameter count in billions (e.g. '8.2B' -> 8.2, '135M' -> 0.135, 'glm-4.7-flash' -> 30.0), or None if unknown."""
     for candidate in (param_str or "", model_name or ""):
         m = re.search(r"(\d+(?:\.\d+)?)\s*[bB]\b", candidate)
         if m:
             return float(m.group(1))
+    for candidate in (param_str or "", model_name or ""):
+        m = re.search(r"(\d+(?:\.\d+)?)\s*[mM]\b", candidate)
+        if m:
+            return round(float(m.group(1)) / 1000.0, 3)
     low = f"{param_str or ''} {model_name or ''}".lower()
     if "glm-4" in low or "glm4" in low:
         return 30.0
@@ -88,6 +140,23 @@ def is_reasoner_model(model_name, family=""):
     """Return True for pure chain-of-thought reasoning models unsuitable as fast tool-calling loops."""
     low = f"{model_name or ''} {family or ''}".lower()
     return "deepseek-r1" in low or "qwq" in low
+
+
+_VISION_MODEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(qwen2\.5-?vl|qwen3-?vl|qwen3\.5|qwen4-?vl|llava\w*|minicpm-v|pixtral|moondream|"
+    r"bakllava|internvl|gemma3|gemma4|llama3\.2-vision|llama4|mistral-small3\.1|vision|vl)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def infer_has_vision(capabilities=None, model_name="", family=""):
+    """Determine if a model supports multimodal image inputs (via Ollama /api/show capabilities or known VL families)."""
+    low = f"{model_name or ''} {family or ''}".lower()
+    if "embed" in low:
+        return False
+    if isinstance(capabilities, list) and capabilities:
+        return "vision" in [str(c).lower() for c in capabilities]
+    return bool(_VISION_MODEL_RE.search(low))
 
 
 def infer_has_tools(capabilities=None, model_name="", family="", default_optimistic=False):

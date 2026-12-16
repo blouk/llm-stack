@@ -70,6 +70,9 @@ from llm_stack.router.state import (  # noqa: E402
     READ_TIMEOUT,
     RouterState,
     STICKY_WAIT_SECONDS,
+    TAGS_REFRESH_INTERVAL,
+    TTFT_TIMEOUT,
+    TUNNEL_STUCK_FAILS,
     VRAM_POLL_FAIL_THRESHOLD,
     VRAM_POLL_INTERVAL,
     WATCHDOG_INTERVAL,
@@ -77,6 +80,7 @@ from llm_stack.router.state import (  # noqa: E402
     acquire_backend as _acquire_backend,
     backend_runtime_stats as _backend_runtime_stats,
     backend_speed_cost as _backend_speed_cost,
+    candidate_speed_cost as _candidate_speed_cost,
     extract_prefix_hash as _extract_prefix_hash,
     inspect_request as _inspect_request,
     is_model_warm as _is_model_warm,
@@ -101,11 +105,13 @@ _in_flight = DEFAULT_STATE.in_flight
 _rr_counters = DEFAULT_STATE.rr_counters
 _unhealthy_until = DEFAULT_STATE.unhealthy_until
 _metrics = DEFAULT_STATE.metrics
+_model_metrics = DEFAULT_STATE.model_metrics
 _recent_requests = DEFAULT_STATE.recent_requests
 _vram_online = DEFAULT_STATE.vram_online
 _vram_fail_counts = DEFAULT_STATE.vram_fail_counts
 _vram_loaded = DEFAULT_STATE.vram_loaded
 _installed_models = DEFAULT_STATE.installed_models
+_tags_refreshed_at = DEFAULT_STATE.tags_refreshed_at
 _prefix_affinity = DEFAULT_STATE.prefix_affinity
 _watchdog_lock = DEFAULT_STATE.watchdog_lock
 _watchdog_procs = DEFAULT_STATE.watchdog_procs

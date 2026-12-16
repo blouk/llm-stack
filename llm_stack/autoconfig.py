@@ -11,7 +11,11 @@ from .core import (
     load_config,
     save_config,
 )
-from .model_catalog import infer_has_tools as _infer_has_tools
+from .model_catalog import (
+    infer_has_tools as _infer_has_tools,
+    is_moe_model as _is_moe_model,
+    parse_quant_quality as _parse_quant_quality,
+)
 from .probe import (
     parse_hardware_probe,
     parse_param_size,
@@ -23,11 +27,41 @@ from .probe import (
 )
 
 
+def _model_quant_quality(m):
+    if "quant_quality" in m and m["quant_quality"] is not None:
+        return int(m["quant_quality"])
+    return _parse_quant_quality(m.get("quant", ""), m.get("name", ""))
+
+
+def _model_is_moe(m):
+    if "is_moe" in m and m["is_moe"] is not None:
+        return bool(m["is_moe"])
+    return _is_moe_model(m.get("name", ""), m.get("family", ""))
+
+
+def _deep_model_rank_key(hw, m):
+    """
+    Rank deep/architect candidates by quantization fidelity (Q4+ >> IQ3_XXS/Q2_K), tool support,
+    MoE efficiency when spilling to system RAM, coder specialization, and parameter count.
+    """
+    vram = hw.get("vram_gb", 0.0)
+    cpu_split = vram < 14.0 and m.get("size_gb", 0.0) > max(0.0, vram - 1.5)
+    q_qual = _model_quant_quality(m)
+    return (
+        q_qual >= 2,
+        q_qual,
+        bool(m.get("has_tools")),
+        bool(_model_is_moe(m)) if cpu_split else True,
+        bool(m.get("is_coder")),
+        float(m.get("params_b", 0.0)),
+    )
+
+
 def _node_tier_score(bname, binfo, hw, models):
     tps_vals = [m["tps"] for m in models if m.get("tps")]
     if tps_vals:
         return (2, max(tps_vals), hw.get("vram_gb", 0.0))
-    vendor_rank = {"nvidia": 3, "amd": 2, "cpu": 1, "unknown": 0}.get(hw.get("gpu_vendor", "unknown"), 0)
+    vendor_rank = {"nvidia": 4, "amd": 3, "intel": 2, "cpu": 1, "unknown": 0}.get(hw.get("gpu_vendor", "unknown"), 0)
     local_bonus = 1 if binfo.get("type") == "local" else 0
     return (1, vendor_rank * 10 + local_bonus * 5 + hw.get("vram_gb", 0.0), hw.get("ram_gb", 0.0))
 
@@ -51,6 +85,8 @@ def _role_caps_list(model_info):
     caps = []
     if model_info.get("has_tools"):
         caps.append("tools")
+    if model_info.get("has_vision"):
+        caps.append("vision")
     if model_info.get("is_coder"):
         caps.append("coder")
     if model_info.get("is_reasoner"):
@@ -90,6 +126,24 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
     all_smart_roles, agent_candidates, code_candidates = [], [], []
     architect_candidates, explore_candidates, compaction_candidates, fast_candidates = [], [], [], []
     primary_node = parent_node if parent_node in node_reports else (sorted_nodes[0][0] if sorted_nodes else None)
+
+    # Pre-identify deep-capable children so when 2+ children can serve 'deep', a discrete 4-10 GB GPU
+    # child with a VRAM-resident coder stays dedicated to fast parallel code/explore while a high-RAM
+    # unified-memory (APU/CPU) child anchors the deep/compaction tier without collapsing all pools.
+    deep_capable_children = set()
+    unified_deep_children = set()
+    for bn_scan, rep_scan in sorted_nodes:
+        if bn_scan == primary_node:
+            continue
+        hw_s = rep_scan["hw"]
+        mods_s = [m for m in rep_scan["models"] if not m["is_uncensored"]]
+        has_arch_s = any(m["params_b"] >= 13.0 and not m["is_reasoner"] for m in mods_s)
+        vram_s, ram_s = hw_s.get("vram_gb", 0.0), hw_s.get("ram_gb", 0.0)
+        unprobed_s = hw_s.get("gpu_vendor") == "unknown" and vram_s == 0.0 and ram_s == 0.0
+        if has_arch_s and (ram_s >= 24.0 or vram_s >= 14.0 or unprobed_s):
+            deep_capable_children.add(bn_scan)
+            if vram_s < 3.0 and ram_s >= 24.0:
+                unified_deep_children.add(bn_scan)
 
     for rank_idx, (bname, rep) in enumerate(sorted_nodes):
         binfo = backends.get(bname, {})
@@ -131,14 +185,28 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
         coder_pool = [m for m in models if m["is_coder"] and 5.0 <= m["params_b"] <= 11.0]
         arch_pool = [m for m in models if m["params_b"] >= 13.0 and not m["is_reasoner"]]
         fast_pool = [m for m in models if m["params_b"] <= 4.5]
+        vision_pool = [m for m in models if m.get("has_vision")]
 
         if zero_swap:
             unprobed_http = hw.get("gpu_vendor") == "unknown" and vram == 0.0 and ram == 0.0
             is_deep_node = (not is_primary) and bool(arch_pool) and (ram >= 24.0 or vram >= 14.0 or unprobed_http)
+            # If another child (e.g. high-RAM APU/unified-memory node) already covers the deep tier,
+            # dedicate a discrete mid-VRAM (3-10 GB) child with a VRAM-fitting 7B coder to fast code/explore.
+            prefer_vram_coder = (
+                is_deep_node
+                and bool(coder_pool)
+                and (3.0 <= vram <= 10.0)
+                and len(deep_capable_children) >= 2
+                and bool(unified_deep_children - {bname})
+                and any(m.get("size_gb", 4.5) <= vram + 0.5 for m in coder_pool)
+            )
+            if prefer_vram_coder:
+                is_deep_node = False
             if is_primary and agent_pool:
                 chosen = max(
                     agent_pool,
                     key=lambda m: (
+                        _model_quant_quality(m) >= 2,
                         not m["is_coder"],
                         any(fam in m["name"].lower() for fam in ("qwen4", "qwen3", "glm")),
                         recommend_options(hw, m)["num_ctx"],
@@ -156,7 +224,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
                 compaction_candidates.append(((opts["num_ctx"] >= 16384, 0, chosen["params_b"]), rname))
                 fast_candidates.append(((0, -rank_idx, chosen["params_b"]), rname))
             elif is_deep_node:
-                chosen = max(arch_pool, key=lambda m: (m["params_b"], m["has_tools"], m["is_coder"]))
+                chosen = max(arch_pool, key=lambda m: _deep_model_rank_key(hw, m))
                 rname, opts = _add_role(
                     f"{bname}-deep", chosen, "deep",
                     f"Zero-swap resident deep/compaction model ({chosen['params_b']:.0f}B) on {bname}",
@@ -167,7 +235,10 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
                     agent_candidates.append(((opts["num_ctx"] >= 16384, -rank_idx, chosen["params_b"]), rname))
                 code_candidates.append(((-rank_idx - 2, chosen["params_b"]), rname))
             elif coder_pool:
-                chosen = max(coder_pool, key=lambda m: (m["has_tools"], m["params_b"], recommend_options(hw, m)["num_ctx"]))
+                chosen = max(
+                    coder_pool,
+                    key=lambda m: (_model_quant_quality(m) >= 2, m["has_tools"], m["params_b"], recommend_options(hw, m)["num_ctx"]),
+                )
                 rname = "code-fast" if (is_local and "code-fast" not in roles) else f"{bname}-coder"
                 rname, opts = _add_role(
                     rname, chosen, "coder",
@@ -191,6 +262,20 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
                 rname, opts = _add_role(f"{bname}-main", chosen, "agent", f"Resident model ({chosen['params_b']:.0f}B) on {bname}")
                 agent_candidates.append(((opts["num_ctx"] >= 16384, -rank_idx, chosen["params_b"]), rname))
                 code_candidates.append(((-rank_idx, chosen["params_b"]), rname))
+            # If this node has a vision model installed that isn't already the resident role,
+            # register an on-demand '<node>-vision' role in the smart 'auto' pool so pasted images
+            # automatically route to it while text-only requests stay zero-swap on resident models.
+            if vision_pool and not any(m["name"] in used_models for m in vision_pool):
+                v_chosen = max(
+                    vision_pool,
+                    key=lambda m: (_model_quant_quality(m) >= 2, bool(m.get("has_tools")), m["params_b"]),
+                )
+                _add_role(
+                    f"{bname}-vision",
+                    v_chosen,
+                    "vision",
+                    f"On-demand multimodal vision model ({v_chosen['params_b']:.0f}B) on {bname}",
+                )
             continue
 
         if agent_pool:
@@ -219,7 +304,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
             explore_candidates.append(((2 if not is_primary else 0, -rank_idx, best_coder["params_b"]), rname))
 
         if arch_pool:
-            best_arch = max(arch_pool, key=lambda m: (m["params_b"], m["is_coder"], m["has_tools"]))
+            best_arch = max(arch_pool, key=lambda m: _deep_model_rank_key(hw, m))
             if best_arch["name"] in used_models:
                 rname, opts, _ = used_models[best_arch["name"]]
                 roles[rname]["tier"] = "deep"
@@ -234,6 +319,12 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
             rname, _ = _add_role(f"{bname}-fast", best_fast, "fast", f"Fast lightweight model ({best_fast['params_b']:.0f}B) on {bname}")
             fast_candidates.append(((2 if not is_primary else 0, -rank_idx, best_fast["params_b"]), rname))
             explore_candidates.append(((1 if not is_primary else 0, -rank_idx, best_fast["params_b"]), rname))
+
+        if not used_models:
+            chosen = max(models, key=lambda m: (m["has_tools"], not m["is_reasoner"], m["params_b"]))
+            rname, opts = _add_role(f"{bname}-main", chosen, "agent", f"Resident model ({chosen['params_b']:.0f}B) on {bname}")
+            agent_candidates.append(((opts["num_ctx"] >= 16384, -rank_idx, chosen["params_b"]), rname))
+            code_candidates.append(((-rank_idx, chosen["params_b"]), rname))
 
     def _ordered_unique(items):
         out, seen = [], set()
@@ -266,7 +357,7 @@ def build_recommended_config(cfg, node_reports, zero_swap=True):
         if fb not in explore_targets:
             explore_targets.append(fb)
     for fb in agent_targets[:1]:
-        if fb not in fast_targets:
+        if fb not in fast_targets and (not fast_targets or roles.get(fb, {}).get("tier") != "deep"):
             fast_targets.append(fb)
 
     pools = {}
@@ -363,6 +454,14 @@ def cmd_auto(args):
             existing_pools[pname] = updated_pool
 
         if pruned_roles:
+            pruned_set = set(pruned_roles)
+            for pname, pinfo in list(existing_pools.items()):
+                if pname in pools or not isinstance(pinfo, dict):
+                    continue
+                old_t = list(pinfo.get("targets") or [])
+                new_t = [t for t in old_t if t not in pruned_set]
+                if len(new_t) != len(old_t):
+                    pinfo["targets"] = new_t
             print(f"\n[info] Replaced stale auto-configured role(s): {', '.join(pruned_roles)}")
         if preserved_offline:
             print(f"[info] Preserved offline node target(s) in pools: {', '.join(preserved_offline)}")
@@ -395,7 +494,7 @@ def cmd_sync(args):
             multi_model=getattr(args, "multi_model", False),
         )
         if not cmd_auto(auto_args):
-            return
+            return False
         print()
 
     if not getattr(args, "no_ctx", False):
@@ -423,3 +522,4 @@ def cmd_sync(args):
                 dry_run=dry_run,
             )
         )
+    return True

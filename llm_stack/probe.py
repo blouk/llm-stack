@@ -9,17 +9,21 @@ import time
 from .core import base_model_key, http_get_json, http_post_json, is_enabled
 from .model_catalog import (
     infer_has_tools,
+    infer_has_vision,
+    is_moe_model,
     is_reasoner_model,
     parse_baked_num_ctx,
     parse_param_size_b,
+    parse_quant_quality,
 )
 
 _HW_PROBE_SH = (
     'ram_kb=$(awk \'/^MemTotal:/ {print $2; exit}\' /proc/meminfo 2>/dev/null || echo 0); '
     'echo "RAM_KB=$ram_kb"; '
     'if command -v nvidia-smi >/dev/null 2>&1; then '
-    '  nv=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1); '
-    '  [ -n "$nv" ] && echo "NVIDIA=$nv"; '
+    '  nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r nv; do '
+    '    [ -n "$nv" ] && echo "NVIDIA=$nv"; '
+    '  done; '
     'fi; '
     'for f in /sys/class/drm/card*/device/mem_info_vram_total; do '
     '  if [ -r "$f" ]; then '
@@ -45,6 +49,7 @@ def parse_hardware_probe(output):
     hw = {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "cpu"}
     drm_vram_max_gb = 0.0
     pci_gpus = []
+    nvidia_gpus = []
     for raw_line in (output or "").splitlines():
         line = raw_line.strip()
         if line.startswith("RAM_KB="):
@@ -55,14 +60,14 @@ def parse_hardware_probe(output):
         elif line.startswith("NVIDIA="):
             val = line.split("=", 1)[1].strip()
             parts = [p.strip() for p in val.split(",")]
-            if parts:
-                hw["gpu"] = parts[0]
-                hw["gpu_vendor"] = "nvidia"
-            if len(parts) >= 2:
-                try:
-                    hw["vram_gb"] = round(float(parts[1]) / 1024.0, 1)
-                except ValueError:
-                    pass
+            if parts and parts[0]:
+                vram_g = 0.0
+                if len(parts) >= 2:
+                    try:
+                        vram_g = float(parts[1]) / 1024.0
+                    except ValueError:
+                        vram_g = 0.0
+                nvidia_gpus.append((parts[0], vram_g))
         elif line.startswith("DRM_VRAM_B="):
             try:
                 vram_b = int(line.split("=", 1)[1].strip())
@@ -75,6 +80,12 @@ def parse_hardware_probe(output):
             cleaned = re.sub(r"^[0-9a-fA-F:.]+\s+[^:]+:\s*", "", raw_pci)
             if cleaned:
                 pci_gpus.append(cleaned)
+
+    if nvidia_gpus:
+        best_nv_name, _ = max(nvidia_gpus, key=lambda g: g[1])
+        hw["gpu"] = f"{best_nv_name} (x{len(nvidia_gpus)})" if len(nvidia_gpus) > 1 else best_nv_name
+        hw["gpu_vendor"] = "nvidia"
+        hw["vram_gb"] = round(sum(g[1] for g in nvidia_gpus), 1)
 
     if hw["vram_gb"] == 0.0 and drm_vram_max_gb > 0.0:
         hw["vram_gb"] = drm_vram_max_gb
@@ -133,6 +144,40 @@ def probe_node_hardware(binfo):
     return {"gpu": None, "vram_gb": 0.0, "ram_gb": 0.0, "gpu_vendor": "unknown"}
 
 
+_DISK_PROBE_SH = (
+    'target="${OLLAMA_MODELS:-$HOME/.ollama}"; '
+    '[ -e "$target" ] || target="$HOME"; '
+    '[ -e "$target" ] || target="/"; '
+    'df -Pk "$target" 2>/dev/null | awk \'NR==2 {print $4}\''
+)
+
+
+def probe_node_disk_free_gb(binfo):
+    """Return available disk space (in GB) on the Ollama model partition for a local or SSH node, or None."""
+    btype = binfo.get("type", "http")
+    if btype == "local":
+        cmd = ["sh", "-c", _DISK_PROBE_SH]
+    elif btype == "ssh":
+        ssh_host = (binfo.get("ssh_host") or "").strip()
+        if not ssh_host or ssh_host.startswith("-"):
+            return None
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
+        if binfo.get("ssh_port"):
+            cmd += ["-p", str(int(binfo["ssh_port"]))]
+        cmd += ["--", ssh_host, _DISK_PROBE_SH]
+    else:
+        return None
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+        if proc.returncode == 0:
+            kb = int((proc.stdout or "").strip().splitlines()[-1].strip())
+            if kb >= 0:
+                return round(kb / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    return None
+
+
 def parse_param_size(param_str, model_name=""):
     return parse_param_size_b(param_str=param_str, model_name=model_name, default=7.0)
 
@@ -152,6 +197,10 @@ def recommend_options(hw, model_info):
     if vram > 0.0 and size <= vram + 0.5:
         return {"num_ctx": 8192, "num_batch": 128}
     if ram >= 24.0:
+        # Constrained discrete GPUs (<=6.5 GB VRAM, e.g. RDNA1 Vulkan) spilling to RAM still need
+        # a smaller prompt batch to prevent Vulkan/VRAM allocation spikes during 16k prefills.
+        if 3.0 <= vram <= 6.5:
+            return {"num_ctx": 16384, "num_batch": 128}
         return {"num_ctx": 16384}
     return {"num_ctx": 8192, "num_batch": 128}
 
@@ -218,6 +267,7 @@ def probe_node_models(burl, bench=False, hw=None, prefetched_tags=None):
         family = details.get("family", "")
         params_b = parse_param_size(details.get("parameter_size", ""), mname)
         baked_ctx = parse_baked_num_ctx(show)
+        quant = details.get("quantization_level", "")
         raw_models.append(
             {
                 "name": mname,
@@ -225,9 +275,12 @@ def probe_node_models(burl, bench=False, hw=None, prefetched_tags=None):
                 "size_gb": size_gb,
                 "params_b": params_b,
                 "family": family,
-                "quant": details.get("quantization_level", ""),
+                "quant": quant,
+                "quant_quality": parse_quant_quality(quant, mname),
+                "is_moe": is_moe_model(mname, family),
                 "capabilities": caps,
                 "has_tools": infer_has_tools(caps, mname, family, default_optimistic=False),
+                "has_vision": infer_has_vision(caps, mname, family),
                 "baked_ctx": baked_ctx,
                 "is_coder": ("coder" in mname.lower() or "code" in mname.lower()),
                 "is_reasoner": is_reasoner_model(mname, family),

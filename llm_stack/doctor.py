@@ -23,8 +23,8 @@ from .core import (
     router_url,
 )
 from .lifecycle import _nodes_attr, ordered_backends_parent_first
-from .model_catalog import options_match_baked, parse_baked_params
-from .registry import count_enabled_pool_targets
+from .model_catalog import options_match_baked, parse_baked_params, parse_quant_quality
+from .registry import count_enabled_pool_targets, resolve_target_meta
 
 
 def cmd_status():
@@ -116,12 +116,12 @@ def _probe_ollama_env(binfo):
     """Best-effort inspection of Ollama engine env flags on local or SSH nodes."""
     btype = binfo.get("type", "http")
     probe_sh = (
-        'pid=$(pgrep -f "ollama serve" 2>/dev/null | head -n1); '
+        'pid=$(pgrep -f "[o]llama serve" 2>/dev/null | head -n1); '
         '[ -z "$pid" ] && pid=$(pgrep -x ollama 2>/dev/null | head -n1); '
         'if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then '
-        '  tr "\\0" "\\n" < "/proc/$pid/environ" | grep -E "^OLLAMA_"; '
+        '  tr "\\0" "\\n" < "/proc/$pid/environ" | grep -E "^OLLAMA_" || true; '
         'elif command -v systemctl >/dev/null 2>&1; then '
-        '  systemctl show ollama -p Environment 2>/dev/null; '
+        '  systemctl show ollama -p Environment 2>/dev/null || true; '
         'fi'
     )
     if btype == "local":
@@ -139,7 +139,7 @@ def _probe_ollama_env(binfo):
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
         if proc.returncode != 0:
-            return {}
+            return None
         env_map = {}
         for line in proc.stdout.splitlines():
             line = line.strip()
@@ -187,9 +187,13 @@ def cmd_doctor(fix=False):
         if not is_enabled(binfo):
             print(f"  [skip] {bname:12s} disabled")
             continue
-        if not is_up_fn(f"{binfo['url']}/api/version"):
+        burl = (binfo.get("url") or "").rstrip("/")
+        if not burl:
+            print(f"  [WARN] {bname:12s} missing url")
+            continue
+        if not is_up_fn(f"{burl}/api/version"):
             offline_backends.add(bname)
-            print(f"  [ERR]  {bname:12s} offline ({binfo['url']})")
+            print(f"  [ERR]  {bname:12s} offline ({burl})")
             continue
         env_map = _probe_ollama_env(binfo)
         if env_map is None:
@@ -209,20 +213,19 @@ def cmd_doctor(fix=False):
         print(f"  {'[OK]  ' if not issues else '[WARN]'} {bname:12s} FA={fa} | KV={kv} | KEEP_ALIVE={ka} | MAX_MODELS={ml}")
         if issues:
             print(f"         Missing optimizations: {', '.join(issues)}")
-            if binfo.get("type") == "ssh":
+            if binfo.get("type") in ("ssh", "local"):
                 needs_systemd_tip.append((bname, binfo))
-            elif binfo.get("type") == "local":
-                print("         Tip: restart local Ollama via 'llm-stack restart' (or add a systemd drop-in if managed by systemd).")
 
     if needs_systemd_tip:
         if fix:
-            print("\n--- Applying Ollama systemd drop-ins via interactive SSH ---")
+            print("\n--- Applying Ollama systemd drop-ins ---")
             for bname, binfo in needs_systemd_tip:
-                shost = binfo.get("ssh_host", bname)
-                if shost.startswith("-"):
-                    print(f"[{bname}] SKIPPED: invalid ssh_host '{shost}'.")
-                    continue
-                max_models = 1 if binfo.get("vram_constrained", True) is not False else max(2, int(binfo.get("max_concurrency", 2)))
+                btype = binfo.get("type", "http")
+                is_constrained = (
+                    binfo.get("vram_constrained", True) is not False
+                    or int(binfo.get("max_concurrency", 1)) <= 1
+                )
+                max_models = 1 if is_constrained else max(2, int(binfo.get("max_concurrency", 2)))
                 dropin_script = (
                     "sudo mkdir -p /etc/systemd/system/ollama.service.d && "
                     "printf '[Service]\\nEnvironment=OLLAMA_FLASH_ATTENTION=1\\n"
@@ -232,15 +235,23 @@ def cmd_doctor(fix=False):
                     "| sudo tee /etc/systemd/system/ollama.service.d/llm-stack.conf >/dev/null && "
                     "sudo systemctl daemon-reload && sudo systemctl restart ollama"
                 )
-                cmd = ["ssh", "-t"]
-                if binfo.get("ssh_port"):
-                    cmd += ["-p", str(int(binfo["ssh_port"]))]
-                cmd += ["--", shost, dropin_script]
-                print(f"\n[{bname}] Configuring {shost} (you may be prompted for sudo password)...")
-                proc = subprocess.run(cmd)
+                if btype == "local":
+                    print(f"\n[{bname}] Configuring local systemd ollama.service (you may be prompted for sudo password)...")
+                    proc = subprocess.run(["sh", "-c", dropin_script])
+                else:
+                    shost = binfo.get("ssh_host", bname)
+                    if shost.startswith("-"):
+                        print(f"[{bname}] SKIPPED: invalid ssh_host '{shost}'.")
+                        continue
+                    cmd = ["ssh", "-t"]
+                    if binfo.get("ssh_port"):
+                        cmd += ["-p", str(int(binfo["ssh_port"]))]
+                    cmd += ["--", shost, dropin_script]
+                    print(f"\n[{bname}] Configuring {shost} (you may be prompted for sudo password)...")
+                    proc = subprocess.run(cmd)
                 print(f"[{bname}] {'OK — systemd drop-in applied and Ollama restarted.' if proc.returncode == 0 else f'FAILED (exit {proc.returncode}).'}")
         else:
-            print("\n  Tip: run 'llm-stack doctor --fix' to apply the systemd drop-in automatically over SSH.")
+            print("\n  Tip: run 'llm-stack doctor --fix' to apply the systemd drop-in automatically (local & SSH).")
 
     print("\n--- Role Baked Options Audit (/v1 OpenCode Safety) ---")
     unbaked = 0
@@ -283,6 +294,40 @@ def cmd_doctor(fix=False):
         print(f"  [OK]   Meta-pool 'auto' [smart] -> {', '.join(pools['auto'].get('targets', []))}")
     else:
         print("  [WARN] Meta-pool 'auto' [smart] not configured — run 'llm-stack sync --auto' to enable Zero-Swap smart routing.")
+
+    # Audit config hygiene: duplicate roles, ultra-low quants in pools, heavy deep models in auto-fast
+    seen_role_sigs = {}
+    dup_groups = []
+    for rname, rinfo in (cfg.get("roles") or {}).items():
+        if not isinstance(rinfo, dict):
+            continue
+        sig = (rinfo.get("backend"), rinfo.get("model"), (rinfo.get("options") or {}).get("num_ctx"))
+        seen_role_sigs.setdefault(sig, []).append(rname)
+    for sig, rnames in seen_role_sigs.items():
+        if len(rnames) > 1:
+            dup_groups.append((rnames, sig))
+    if dup_groups:
+        for rnames, (bn, mn, ctx) in dup_groups:
+            print(f"  [WARN] Duplicate roles for {bn}:{mn} (ctx={ctx or 'default'}): {', '.join(rnames)}")
+
+    low_quant_warned = set()
+    for pname, pinfo in pools.items():
+        for target in pinfo.get("targets") or []:
+            bn, mn, _, en = resolve_target_meta(cfg, target)
+            if not en or not mn:
+                continue
+            if parse_quant_quality("", mn) == 0 and (pname, target) not in low_quant_warned:
+                low_quant_warned.add((pname, target))
+                print(
+                    f"  [WARN] Pool '{pname}' target '{target}' ({bn}:{mn}) uses ultra-low quantization "
+                    "(IQ2/IQ3_XXS/Q2_K) — consider Q4_K_M for reliable code & tool calling."
+                )
+    if "auto-fast" in pools:
+        roles_cfg = cfg.get("roles") or {}
+        for t in pools["auto-fast"].get("targets") or []:
+            rinfo = roles_cfg.get(t) or {}
+            if rinfo.get("tier") == "deep" or float(rinfo.get("params_b") or 0) >= 13.0:
+                print(f"  [WARN] Pool 'auto-fast' includes heavy deep role '{t}' — prefer <=8B resident models for titles/summaries.")
 
 
 def cmd_stats(args):

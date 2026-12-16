@@ -5,6 +5,7 @@ import sys
 
 from ..core import (
     RUN_DIR,
+    atomic_write_text,
     ensure_dirs,
     get_node_role,
     get_orchestration_mode,
@@ -126,7 +127,9 @@ def cmd_review(args):
 
     static_by_file = {}
     if not getattr(args, "no_static", False):
-        static_by_file = _run_static_analysis(items)
+        chunk_file_set = {fname for ch in chunks for fname in ch.get("files", [])}
+        static_items = [item for item in items if item[0] in chunk_file_set] if chunk_file_set else items
+        static_by_file = _run_static_analysis(static_items)
         total_static = sum(len(v) for v in static_by_file.values())
         if total_static:
             print(f"\n=== STATIC PRE-CHECK ({total_static} finding(s)) ===")
@@ -282,11 +285,9 @@ def cmd_review(args):
             header_lines.append(f"# Review skipped: {', '.join(skipped_labels)}")
         payload_md = "\n".join(header_lines) + "\n\n" + final_report.strip() + "\n"
         last_review_path = os.path.join(RUN_DIR, "last-review.md")
-        with open(last_review_path, "w", encoding="utf-8") as f:
-            f.write(payload_md)
+        atomic_write_text(last_review_path, payload_md, encoding="utf-8")
         if args.save:
-            with open(args.save, "w", encoding="utf-8") as f:
-                f.write(payload_md)
+            atomic_write_text(args.save, payload_md, encoding="utf-8")
             print(f"\n[saved] Review written to {args.save}")
         else:
             print(f"\n[saved] Last review cached at {last_review_path} (run 'llm-stack fix' to apply fixes)")

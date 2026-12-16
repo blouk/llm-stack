@@ -124,6 +124,9 @@ def cmd_node_add(args):
         print("Error: specify exactly one of --ssh <ssh_host> OR --url <http://host:port>.")
         sys.exit(1)
 
+    existing_binfo = backends.get(name)
+    node_role = get_node_role(cfg, name, existing_binfo) if existing_binfo is not None else "child"
+
     if args.ssh:
         if args.ssh.strip().startswith("-"):
             print(f"Error: invalid SSH host '{args.ssh}' (must not start with '-').")
@@ -139,7 +142,7 @@ def cmd_node_add(args):
         local_port = args.local_port or find_free_local_port(cfg)
         entry = {
             "type": "ssh",
-            "node_role": "child",
+            "node_role": node_role,
             "enabled": True,
             "ssh_host": args.ssh,
             "remote_port": args.remote_port,
@@ -156,12 +159,14 @@ def cmd_node_add(args):
             sys.exit(1)
         entry = {
             "type": "http",
-            "node_role": "child",
+            "node_role": node_role,
             "enabled": True,
             "url": args.url.rstrip("/"),
             "description": args.desc or f"Direct HTTP child worker ({args.url})",
         }
 
+    if existing_binfo is not None:
+        _nodes_attr("stop_backend", stop_backend)(name, existing_binfo)
     backends[name] = entry
     save_config(cfg)
     print(f"Node '{name}' added to {cfg_path} -> {entry['url']}")
@@ -374,17 +379,21 @@ def cmd_model_list():
         if not is_enabled(binfo):
             print(f"\n--- {bname} [DISABLED] ---")
             continue
-        tags = get_fn(f"{binfo['url']}/api/tags", timeout=3.0)
-        if not tags:
-            print(f"\n--- {bname} [OFFLINE] ({binfo['url']}) ---")
+        burl = (binfo.get("url") or "").rstrip("/")
+        if not burl:
+            print(f"\n--- {bname} [NO URL] ---")
             continue
-        print(f"\n--- {bname} [ONLINE] ({binfo['url']}) ---")
-        for m in tags.get("models", []):
+        tags = get_fn(f"{burl}/api/tags", timeout=3.0)
+        if not tags:
+            print(f"\n--- {bname} [OFFLINE] ({burl}) ---")
+            continue
+        print(f"\n--- {bname} [ONLINE] ({burl}) ---")
+        for m in tags.get("models") or []:
             mname = m.get("name", "?")
             size_gb = (m.get("size", 0) or 0) / (1024 ** 3)
             baked_params = {}
             try:
-                show, _, _ = post_fn(f"{binfo['url']}/api/show", {"name": mname}, timeout=3.0)
+                show, _, _ = post_fn(f"{burl}/api/show", {"name": mname}, timeout=3.0)
                 baked_params = parse_baked_params(show)
             except Exception:
                 pass
@@ -447,7 +456,7 @@ def cmd_model_sync_ctx(args):
             continue
 
         new_name = baked_ctx_model_name(base_model, ctx)
-        if new_name == base_model and parse_baked_num_ctx(show) is None:
+        if new_name == base_model:
             repo, tag = split_model_tag(base_model)
             suffix = f"{ctx // 1024}k" if ctx % 1024 == 0 else str(ctx)
             new_name = f"{repo}:{tag or 'latest'}-ctx{suffix}"

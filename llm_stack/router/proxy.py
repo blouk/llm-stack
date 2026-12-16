@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import socket
 import sys
 import time
 import urllib.parse
@@ -17,6 +18,7 @@ from .state import (
     DEFAULT_STATE,
     MAX_REQUEST_BODY_BYTES,
     READ_TIMEOUT,
+    TTFT_TIMEOUT,
     acquire_backend,
     backend_runtime_stats,
     inspect_request,
@@ -53,14 +55,38 @@ ALLOWED_POST_PATHS = frozenset(
 )
 
 
+def _sanitize_header_value(value):
+    """Strip CR/LF and coerce to ASCII-safe header text to prevent header injection or encoding errors."""
+    text = str(value).replace("\r", "").replace("\n", "")
+    return text.encode("ascii", errors="ignore").decode("ascii")
+
+
+def _extract_model_list(payload):
+    """Safely extract a list of dict entries from an Ollama /api/tags or /api/ps payload."""
+    if not isinstance(payload, dict):
+        return []
+    models = payload.get("models")
+    if not isinstance(models, list):
+        return []
+    return [m for m in models if isinstance(m, dict) and m.get("name")]
+
+
 class RouterHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30.0
     state = DEFAULT_STATE
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def handle_one_request(self):
         try:
             super().handle_one_request()
-        except (ConnectionResetError, BrokenPipeError):
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError):
             self.close_connection = True
 
     def _read_request_body(self):
@@ -83,9 +109,11 @@ class RouterHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self._send_cors_headers()
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
-                self.send_header(k, v)
+                self.send_header(k, _sanitize_header_value(v))
         self.end_headers()
         self.wfile.write(data)
 
@@ -167,8 +195,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                     "errors": m.get("errors", 0),
                     "ema_latency_s": round(ema_lat, 3) if ema_lat is not None else None,
                     "ema_ttft_s": round(ema_ttft, 3) if ema_ttft is not None else None,
-                    "models_count": len(tags.get("models", [])) if tags else 0,
-                    "loaded_models": [mm.get("name") for mm in (ps or {}).get("models", [])],
+                    "models_count": len(_extract_model_list(tags)),
+                    "loaded_models": [mm["name"] for mm in _extract_model_list(ps)],
                 }
             self._send_json(
                 200,
@@ -191,6 +219,17 @@ class RouterHandler(BaseHTTPRequestHandler):
                 ema_lat, ema_ttft, ema_bps = m.get("ema_latency_s"), m.get("ema_ttft_s"), m.get("ema_stream_bps")
                 with st.state_lock:
                     warm_models = sorted(st.vram_loaded.get(bname) or set())
+                    per_model = {}
+                    for (mb, mn), mm in st.model_metrics.items():
+                        if mb != bname:
+                            continue
+                        per_model[mn] = {
+                            "requests": mm.get("requests", 0),
+                            "errors": mm.get("errors", 0),
+                            "ema_latency_s": round(mm["ema_latency_s"], 3) if mm.get("ema_latency_s") is not None else None,
+                            "ema_ttft_s": round(mm["ema_ttft_s"], 3) if mm.get("ema_ttft_s") is not None else None,
+                            "ema_stream_bps": round(mm["ema_stream_bps"], 1) if mm.get("ema_stream_bps") is not None else None,
+                        }
                 stats_backends[bname] = {
                     "enabled": is_enabled(binfo),
                     "type": binfo.get("type", "http"),
@@ -204,6 +243,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                     "ema_ttft_s": round(ema_ttft, 3) if ema_ttft is not None else None,
                     "ema_stream_bps": round(ema_bps, 1) if ema_bps is not None else None,
                     "loaded_models": warm_models,
+                    "models": per_model,
                     "last_status": m.get("last_status"),
                     "last_model": m.get("last_model"),
                     "last_ts": m.get("last_ts"),
@@ -241,7 +281,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                         items.append({"id": rname, "object": "model", "created": now, "owned_by": f"{rb}:{rm}"})
                 for bname, binfo in backends.items():
                     if is_enabled(binfo):
-                        for m in (probed.get(bname, {}).get("/api/tags") or {}).get("models", []):
+                        for m in _extract_model_list(probed.get(bname, {}).get("/api/tags")):
                             items.append({"id": f"{bname}/{m['name']}", "object": "model", "created": now, "owned_by": bname})
                 self._send_json(200, {"object": "list", "data": items})
                 return
@@ -263,7 +303,7 @@ class RouterHandler(BaseHTTPRequestHandler):
                     models.append({"name": rname, "model": rname, "details": {"family": rb, "target_model": rm}})
             for bname, binfo in backends.items():
                 if is_enabled(binfo):
-                    for m in (probed.get(bname, {}).get("/api/tags") or {}).get("models", []):
+                    for m in _extract_model_list(probed.get(bname, {}).get("/api/tags")):
                         entry = dict(m)
                         entry["name"] = entry["model"] = f"{bname}/{m['name']}"
                         models.append(entry)
@@ -275,7 +315,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             probed = self._probe_backends_parallel(backends, ("/api/ps",), timeout=2.5)
             for bname, binfo in backends.items():
                 if is_enabled(binfo):
-                    for m in (probed.get(bname, {}).get("/api/ps") or {}).get("models", []):
+                    for m in _extract_model_list(probed.get(bname, {}).get("/api/ps")):
                         entry = dict(m)
                         entry["backend"] = bname
                         entry["name"] = f"{bname}/{m['name']}"
@@ -334,6 +374,9 @@ class RouterHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": f"Missing '{model_key}' field"})
             return
         requested_model = requested_model.strip()
+        if any(ord(ch) < 32 or ord(ch) >= 127 for ch in requested_model):
+            self._send_json(400, {"error": f"Invalid '{model_key}' value: must be printable ASCII"})
+            return
 
         req_info = inspect_request(body, self.headers) if path in (
             "/v1/chat/completions", "/v1/completions", "/api/chat", "/api/generate"
@@ -391,15 +434,25 @@ class RouterHandler(BaseHTTPRequestHandler):
                 t_req = time.monotonic()
 
                 try:
+                    binfo_cur = (cfg.get("backends") or {}).get(bname) or {}
                     headers = {"Content-Type": "application/json", "Content-Length": str(len(forwarded_bytes))}
-                    if "Authorization" in self.headers:
+                    if binfo_cur.get("forward_auth") is True and "Authorization" in self.headers:
                         headers["Authorization"] = self.headers["Authorization"]
 
+                    header_timeout = min(
+                        float(rt_attr("READ_TIMEOUT", READ_TIMEOUT)),
+                        max(1.0, float(rt_attr("TTFT_TIMEOUT", TTFT_TIMEOUT))),
+                    )
+                    read_timeout = float(rt_attr("READ_TIMEOUT", READ_TIMEOUT))
                     conn.connect()
                     if conn.sock is not None:
-                        conn.sock.settimeout(READ_TIMEOUT)
+                        try:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
+                        conn.sock.settimeout(header_timeout)
                     conn.request("POST", self.path, body=forwarded_bytes, headers=headers)
-                    if not wait_upstream_or_client_disconnect(self.connection, conn.sock, READ_TIMEOUT):
+                    if not wait_upstream_or_client_disconnect(self.connection, conn.sock, header_timeout):
                         self.close_connection = True
                         self.log_message(
                             "client disconnected during %s -> %s:%s (aborted after %.2fs)",
@@ -407,10 +460,11 @@ class RouterHandler(BaseHTTPRequestHandler):
                         )
                         return
                     resp = conn.getresponse()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(read_timeout)
                     ttft_s = time.monotonic() - t_req
 
                     if pool_name and not is_last and resp.status in (404, 500, 502, 503, 504):
-                        resp.read()
                         if resp.status >= 500:
                             mark_unhealthy(bname, state=st)
                         record_metric(
@@ -422,6 +476,35 @@ class RouterHandler(BaseHTTPRequestHandler):
                         self.log_message("Pool '%s' failover: %s returned HTTP %s, trying next candidate", pool_name, bname, resp.status)
                         continue
 
+                    prefetched_err_body = None
+                    if resp.status == 400:
+                        prefetched_err_body = resp.read(65536)
+                        err_snippet = prefetched_err_body.decode("utf-8", errors="replace").strip()
+                        err_low = err_snippet.lower()
+                        is_cap_mismatch = (
+                            "does not support tools" in err_low
+                            or "does not support multimodal" in err_low
+                            or "does not support image" in err_low
+                        )
+                        if pool_name and not is_last and is_cap_mismatch:
+                            cap_kind = "multimodal/vision" if ("multimodal" in err_low or "image" in err_low) else "tools"
+                            record_metric(
+                                bname, 400, time.monotonic() - t_req, ttft_s=ttft_s,
+                                model=real_model, path=path, requested=requested_model, pool=pool_name,
+                                reason=route_reason, is_stream=False, state=st,
+                            )
+                            attempts.append(f"{bname} ({burl}): HTTP 400 (no {cap_kind} support)")
+                            self.log_message(
+                                "Pool '%s' failover: %s:%s does not support %s, trying next candidate",
+                                pool_name, bname, real_model, cap_kind,
+                            )
+                            continue
+                        if err_snippet:
+                            self.log_message(
+                                "Upstream HTTP 400 from %s:%s (%s): %s",
+                                bname, real_model, path, err_snippet[:200].replace("\n", " "),
+                            )
+
                     if resp.status >= 500:
                         mark_unhealthy(bname, state=st)
                     else:
@@ -430,11 +513,11 @@ class RouterHandler(BaseHTTPRequestHandler):
                     self.send_response(resp.status)
                     self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
                     self._send_cors_headers()
-                    self.send_header("X-LLM-Backend", bname)
-                    self.send_header("X-LLM-Model", real_model)
-                    self.send_header("X-LLM-Route-Reason", route_reason)
+                    self.send_header("X-LLM-Backend", _sanitize_header_value(bname))
+                    self.send_header("X-LLM-Model", _sanitize_header_value(real_model))
+                    self.send_header("X-LLM-Route-Reason", _sanitize_header_value(route_reason))
                     if pool_name:
-                        self.send_header("X-LLM-Pool", pool_name)
+                        self.send_header("X-LLM-Pool", _sanitize_header_value(pool_name))
 
                     forwarded_bytes_out = [0]
 
@@ -453,12 +536,22 @@ class RouterHandler(BaseHTTPRequestHandler):
                             raise ClientWriteError() from cw_exc
 
                     resp_len = resp.getheader("Content-Length")
-                    if resp_len is not None:
+                    expected_len = None
+                    if not getattr(resp, "chunked", False) and resp_len is not None:
                         try:
-                            expected_len = int(resp_len.strip())
+                            parsed_len = int(resp_len.strip())
+                            if parsed_len >= 0:
+                                expected_len = parsed_len
                         except ValueError:
                             expected_len = None
-                        self.send_header("Content-Length", resp_len)
+                    if prefetched_err_body is not None:
+                        self.send_header("Content-Length", str(len(prefetched_err_body)))
+                        _end_client_headers()
+                        headers_sent = True
+                        if prefetched_err_body:
+                            _write_client(prefetched_err_body)
+                    elif expected_len is not None:
+                        self.send_header("Content-Length", str(expected_len))
                         _end_client_headers()
                         headers_sent = True
                         while True:
@@ -466,10 +559,11 @@ class RouterHandler(BaseHTTPRequestHandler):
                             if not chunk:
                                 break
                             _write_client(chunk)
-                        if expected_len is not None and forwarded_bytes_out[0] < expected_len:
+                        if forwarded_bytes_out[0] < expected_len:
                             raise http.client.IncompleteRead(b"", expected_len - forwarded_bytes_out[0])
                     elif self.request_version == "HTTP/1.0":
                         self.close_connection = True
+                        self.send_header("Connection", "close")
                         _end_client_headers()
                         headers_sent = True
                         if not relay_stream_with_disconnect_watch(resp, conn.sock, self.connection, _write_client):
@@ -489,6 +583,9 @@ class RouterHandler(BaseHTTPRequestHandler):
                         _write_client(b"0\r\n\r\n", count_len=0)
 
                     total_s = time.monotonic() - t_req
+                    is_stream_resp = (prefetched_err_body is None) and (
+                        expected_len is None or body.get("stream") is True
+                    )
                     if resp.status < 400:
                         binfo = (cfg.get("backends") or {}).get(bname) or {}
                         record_vram_warm(
@@ -501,7 +598,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                     record_metric(
                         bname, resp.status, total_s, ttft_s=ttft_s, model=real_model,
                         path=path, requested=requested_model, pool=pool_name,
-                        reason=route_reason, resp_bytes=forwarded_bytes_out[0], state=st,
+                        reason=route_reason, resp_bytes=forwarded_bytes_out[0],
+                        is_stream=is_stream_resp, state=st,
                     )
                     pool_tag = f" [pool:{pool_name}]" if pool_name else ""
                     self.log_message(
@@ -556,3 +654,4 @@ class RouterHandler(BaseHTTPRequestHandler):
 
 class RouterServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64

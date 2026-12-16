@@ -36,8 +36,15 @@ from llm_stack.nodes import (
     cmd_status,
     cmd_stop,
 )
-from llm_stack.opencode import cmd_opencode_init, cmd_opencode_status, cmd_opencode_wrapper
+from llm_stack.opencode import (
+    cmd_opencode_init,
+    cmd_opencode_launch,
+    cmd_opencode_prepare,
+    cmd_opencode_status,
+    cmd_opencode_wrapper,
+)
 from llm_stack.review import cmd_review
+from llm_stack.upgrade import cmd_upgrade
 
 
 def build_parser():
@@ -82,7 +89,21 @@ def build_parser():
     p_sync.add_argument("--hybrid", action="store_true", help="Sync OpenCode in hybrid mode (keep cloud primary)")
     p_sync.add_argument("--local-primary", action="store_true", help="Force llm-stack as OpenCode primary model")
     p_sync.add_argument("--keep-default-model", action="store_true", help="Do not modify OpenCode default model")
+    p_sync.add_argument("--no-reload", action="store_true", help="Skip calling 'opencode reload' after syncing")
     p_sync.add_argument("--dry-run", action="store_true", help="Preview changes without modifying models or configs")
+
+    p_upg = sub.add_parser(
+        "upgrade",
+        help="Discover stronger hardware-fitted LLMs on ollama.com, pull, smoke-test (tools + VRAM), and promote",
+    )
+    p_upg.add_argument("--check", action="store_true", help="Only check for stronger models without pulling")
+    p_upg.add_argument("--yes", "-y", action="store_true", help="Pull, smoke-test, and promote without interactive prompt")
+    p_upg.add_argument("--node", help="Restrict upgrade check/install to a single node name")
+    p_upg.add_argument("--prune", action="store_true", help="Delete superseded models after verified promotion")
+    p_upg.add_argument("--min-free-gb", type=float, default=None, help="Minimum free disk space (GB) to keep after pull (default: 15)")
+    p_upg.add_argument("--offline", action="store_true", help="Use curated local catalog only without querying ollama.com")
+    p_upg.add_argument("--force", action="store_true", help="Clear previous failed-candidate cooldowns before checking")
+    p_upg.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
 
     p_warm = sub.add_parser("warmup", help="Preload roles into memory")
     p_warm.add_argument("roles", nargs="*")
@@ -244,17 +265,18 @@ def build_parser():
         p_oi.add_argument("--model", help="Override default primary model/pool under llm-stack")
         p_oi.add_argument("--small-model", help="Override small_model/pool under llm-stack")
         p_oi.add_argument("--plan-model", help="Override agent.plan model/pool under llm-stack")
-        p_oi.add_argument(
+        mode_grp = p_oi.add_mutually_exclusive_group()
+        mode_grp.add_argument(
             "--keep-default-model",
             action="store_true",
             help="Only register provider/agents/commands/skill without changing default model or small_model",
         )
-        p_oi.add_argument(
+        mode_grp.add_argument(
             "--hybrid",
             action="store_true",
             help="Hybrid mode: keep primary cloud model, offload small_model/titles, subagents & /review to llm-stack",
         )
-        p_oi.add_argument(
+        mode_grp.add_argument(
             "--local-primary",
             action="store_true",
             help="Force llm-stack as primary model even if a cloud model is already configured",
@@ -263,12 +285,13 @@ def build_parser():
         p_oi.add_argument("--no-commands", action="store_true", help="Skip installing OpenCode slash commands (/review, /stack)")
         p_oi.add_argument("--no-skill", action="store_true", help="Skip installing the global llm-stack skill")
         p_oi.add_argument("--no-reload", action="store_true", help="Skip calling 'opencode reload' after syncing")
-        p_oi.add_argument(
+        perm_grp = p_oi.add_mutually_exclusive_group()
+        perm_grp.add_argument(
             "--no-permissions",
             action="store_true",
             help="Skip installing safe default permission rules in opencode.json",
         )
-        p_oi.add_argument(
+        perm_grp.add_argument(
             "--reset-permissions",
             action="store_true",
             help="Overwrite existing permission rules in opencode.json with safe defaults",
@@ -278,98 +301,139 @@ def build_parser():
     p_os = osub.add_parser("status", help="Check OpenCode integration status")
     p_os.add_argument("--config-dir", help="OpenCode config directory (default: ~/.config/opencode)")
 
-    osub.add_parser("wrapper", help="Print a bash/zsh wrapper function to auto-start llm-stack before opencode")
+    p_op = osub.add_parser(
+        "prepare",
+        help="Wake online machines, optimize Zero-Swap pools for available GPUs, and sync OpenCode",
+    )
+    p_op.add_argument("--config-dir", help="OpenCode config directory (default: ~/.config/opencode)")
+    p_op.add_argument("--force", action="store_true", help="Force re-sync even if online topology is unchanged")
+    p_op.add_argument("--quiet", "-q", action="store_true", help="Suppress status banner output")
+    p_op.add_argument("--no-upgrade", action="store_true", help="Skip triggering background auto-upgrade check")
+    p_op.add_argument("--no-reload", action="store_true", help="Skip calling 'opencode reload'")
+
+    p_ol = osub.add_parser(
+        "launch",
+        help="Prepare the strongest available multi-machine config and launch OpenCode directly",
+    )
+    p_ol.add_argument("--config-dir", help="OpenCode config directory (default: ~/.config/opencode)")
+    p_ol.add_argument("--force", action="store_true", help="Force re-sync even if online topology is unchanged")
+    p_ol.add_argument("--quiet", "-q", action="store_true", help="Suppress status banner output")
+    p_ol.add_argument("--no-upgrade", action="store_true", help="Skip triggering background auto-upgrade check")
+    p_ol.add_argument("opencode_args", nargs=argparse.REMAINDER, help="Arguments forwarded to 'opencode'")
+
+    osub.add_parser("wrapper", help="Print a bash/zsh wrapper function that dynamically optimizes llm-stack before opencode")
 
     return p
+
+
+def _missing_subcommand(parser, cmd_name):
+    try:
+        parser.parse_args([cmd_name, "--help"])
+    except SystemExit:
+        pass
+    sys.exit(2)
 
 
 def main():
     parser = build_parser()
     args = parser.parse_args()
 
-    if args.cmd == "start":
-        cmd_start()
-    elif args.cmd == "stop":
-        cmd_stop()
-    elif args.cmd == "restart":
-        cmd_stop()
-        time.sleep(0.8)
-        cmd_start()
-    elif args.cmd == "status":
-        cmd_status()
-    elif args.cmd == "stats":
-        cmd_stats(args)
-    elif args.cmd == "doctor":
-        cmd_doctor(fix=getattr(args, "fix", False))
-    elif args.cmd == "mode":
-        cmd_mode(args.orchestration_mode)
-    elif args.cmd == "auto":
-        cmd_auto(args)
-    elif args.cmd == "sync":
-        cmd_sync(args)
-    elif args.cmd == "logs":
-        cmd_logs()
-    elif args.cmd == "warmup":
-        cmd_warmup(args.roles)
-    elif args.cmd == "test":
-        cmd_test(args.roles)
-    elif args.cmd == "ask":
-        cmd_ask(args.prompt)
-    elif args.cmd == "delegate":
-        cmd_delegate(args.task)
-    elif args.cmd == "review":
-        cmd_review(args)
-    elif args.cmd == "fix":
-        cmd_fix(args)
-    elif args.cmd == "node":
-        if args.node_cmd == "list":
-            cmd_node_list()
-        elif args.node_cmd == "add":
-            cmd_node_add(args)
-        elif args.node_cmd == "remove":
-            cmd_node_remove(args)
-        elif args.node_cmd == "enable":
-            cmd_node_toggle(args.name, True)
-        elif args.node_cmd == "disable":
-            cmd_node_toggle(args.name, False)
+    try:
+        if args.cmd == "start":
+            cmd_start()
+        elif args.cmd == "stop":
+            cmd_stop()
+        elif args.cmd == "restart":
+            cmd_stop()
+            time.sleep(0.8)
+            cmd_start()
+        elif args.cmd == "status":
+            cmd_status()
+        elif args.cmd == "stats":
+            cmd_stats(args)
+        elif args.cmd == "doctor":
+            cmd_doctor(fix=getattr(args, "fix", False))
+        elif args.cmd == "mode":
+            cmd_mode(args.orchestration_mode)
+        elif args.cmd == "auto":
+            if not cmd_auto(args):
+                sys.exit(1)
+        elif args.cmd == "sync":
+            if not cmd_sync(args):
+                sys.exit(1)
+        elif args.cmd == "upgrade":
+            if not cmd_upgrade(args):
+                sys.exit(1)
+        elif args.cmd == "logs":
+            cmd_logs()
+        elif args.cmd == "warmup":
+            cmd_warmup(args.roles)
+        elif args.cmd == "test":
+            cmd_test(args.roles)
+        elif args.cmd == "ask":
+            cmd_ask(args.prompt)
+        elif args.cmd == "delegate":
+            cmd_delegate(args.task)
+        elif args.cmd == "review":
+            cmd_review(args)
+        elif args.cmd == "fix":
+            cmd_fix(args)
+        elif args.cmd == "node":
+            if args.node_cmd == "list":
+                cmd_node_list()
+            elif args.node_cmd == "add":
+                cmd_node_add(args)
+            elif args.node_cmd == "remove":
+                cmd_node_remove(args)
+            elif args.node_cmd == "enable":
+                cmd_node_toggle(args.name, True)
+            elif args.node_cmd == "disable":
+                cmd_node_toggle(args.name, False)
+            else:
+                _missing_subcommand(parser, "node")
+        elif args.cmd == "role":
+            if args.role_cmd == "list":
+                cmd_role_list()
+            elif args.role_cmd == "add":
+                cmd_role_add(args)
+            elif args.role_cmd == "remove":
+                cmd_role_remove(args)
+            else:
+                _missing_subcommand(parser, "role")
+        elif args.cmd == "pool":
+            if args.pool_cmd == "list":
+                cmd_pool_list()
+            elif args.pool_cmd == "add":
+                cmd_pool_add(args)
+            elif args.pool_cmd == "remove":
+                cmd_pool_remove(args)
+            else:
+                _missing_subcommand(parser, "pool")
+        elif args.cmd == "model":
+            if args.model_cmd == "list":
+                cmd_model_list()
+            elif args.model_cmd == "sync-ctx":
+                cmd_model_sync_ctx(args)
+            else:
+                _missing_subcommand(parser, "model")
+        elif args.cmd == "opencode":
+            if args.opencode_cmd in ("init", "sync"):
+                cmd_opencode_init(args)
+            elif args.opencode_cmd == "status":
+                cmd_opencode_status(args)
+            elif args.opencode_cmd == "prepare":
+                cmd_opencode_prepare(args)
+            elif args.opencode_cmd == "launch":
+                cmd_opencode_launch(args)
+            elif args.opencode_cmd == "wrapper":
+                cmd_opencode_wrapper()
+            else:
+                _missing_subcommand(parser, "opencode")
         else:
-            parser.parse_args(["node", "--help"])
-    elif args.cmd == "role":
-        if args.role_cmd == "list":
-            cmd_role_list()
-        elif args.role_cmd == "add":
-            cmd_role_add(args)
-        elif args.role_cmd == "remove":
-            cmd_role_remove(args)
-        else:
-            parser.parse_args(["role", "--help"])
-    elif args.cmd == "pool":
-        if args.pool_cmd == "list":
-            cmd_pool_list()
-        elif args.pool_cmd == "add":
-            cmd_pool_add(args)
-        elif args.pool_cmd == "remove":
-            cmd_pool_remove(args)
-        else:
-            parser.parse_args(["pool", "--help"])
-    elif args.cmd == "model":
-        if args.model_cmd == "list":
-            cmd_model_list()
-        elif args.model_cmd == "sync-ctx":
-            cmd_model_sync_ctx(args)
-        else:
-            parser.parse_args(["model", "--help"])
-    elif args.cmd == "opencode":
-        if args.opencode_cmd in ("init", "sync"):
-            cmd_opencode_init(args)
-        elif args.opencode_cmd == "status":
-            cmd_opencode_status(args)
-        elif args.opencode_cmd == "wrapper":
-            cmd_opencode_wrapper()
-        else:
-            parser.parse_args(["opencode", "--help"])
-    else:
-        parser.print_help()
+            parser.print_help()
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == "__main__":

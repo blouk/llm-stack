@@ -34,17 +34,45 @@ from .patcher import (
 from .review import _discover_reviewers, _iter_directory_files
 
 
-def _resolve_fix_files(targets, exts=None, base_dir=None):
+def _is_within_any_root(path, roots):
+    real_p = os.path.realpath(path)
+    for root in roots:
+        try:
+            if os.path.commonpath([root, real_p]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _resolve_fix_files(targets, exts=None, base_dir=None, from_report=False, allowed_roots=None):
     resolved, seen = [], set()
+    roots = [os.path.realpath(r) for r in (allowed_roots or [os.getcwd()])]
     for target in targets:
+        if from_report and os.path.isabs(target):
+            print(f"Error: refusing absolute target path '{target}' from review report.")
+            sys.exit(1)
         candidate = target
         if not os.path.exists(candidate) and base_dir:
+            if from_report and not _is_within_any_root(base_dir, roots):
+                print(f"Error: refusing review base directory '{base_dir}' outside allowed workspace.")
+                sys.exit(1)
             alt = os.path.join(base_dir, target)
             if os.path.exists(alt):
                 candidate = alt
 
+        if os.path.islink(candidate):
+            print(f"Error: refusing to modify symlink '{target}'.")
+            sys.exit(1)
+
+        if from_report and not _is_within_any_root(candidate, roots):
+            print(f"Error: refusing target '{target}' outside allowed workspace.")
+            sys.exit(1)
+
         if os.path.isdir(candidate):
             for _, full in _iter_directory_files(candidate, exts=exts):
+                if from_report and not _is_within_any_root(full, roots):
+                    continue
                 if full not in seen:
                     seen.add(full)
                     resolved.append(full)
@@ -71,10 +99,16 @@ def cmd_fix(args):
     raw_targets = list(args.files)
     report_base = None
 
+    targets_from_report = False
+    allowed_roots = [os.getcwd()]
     if len(raw_targets) == 1 and not from_file:
         is_rep, rep_base, rep_targets = _parse_review_report(raw_targets[0])
         if is_rep:
+            report_dir = os.path.dirname(os.path.abspath(raw_targets[0]))
+            if report_dir:
+                allowed_roots.append(report_dir)
             from_file, raw_targets, report_base = raw_targets[0], rep_targets, rep_base
+            targets_from_report = True
             print(f"[info] Detected review report '{from_file}' -> targeting: {', '.join(raw_targets)}")
 
     if not raw_targets:
@@ -82,10 +116,21 @@ def cmd_fix(args):
         if candidate_report != "-" and os.path.isfile(candidate_report):
             is_rep, rep_base, rep_targets = _parse_review_report(candidate_report)
             if is_rep and rep_targets:
+                if from_file:
+                    report_dir = os.path.dirname(os.path.abspath(from_file))
+                    if report_dir:
+                        allowed_roots.append(report_dir)
                 from_file, raw_targets, report_base = candidate_report, rep_targets, rep_base
+                targets_from_report = True
                 print(f"[info] Loaded targets from '{candidate_report}': {', '.join(raw_targets)}")
 
-    target_files = _resolve_fix_files(raw_targets, exts=args.ext, base_dir=report_base)
+    target_files = _resolve_fix_files(
+        raw_targets,
+        exts=args.ext,
+        base_dir=report_base,
+        from_report=targets_from_report,
+        allowed_roots=allowed_roots,
+    )
     if not target_files:
         print("Usage: llm-stack fix [file_or_dir...|review.md] [--from review.md] [--instruction '...']")
         sys.exit(1)
@@ -301,7 +346,7 @@ def cmd_fix(args):
         if syntax_msg:
             print(f"  [check:{'OK' if syntax_ok else 'WARN'}] {syntax_msg}")
 
-        diff_lines = list(
+        raw_diff_lines = list(
             difflib.unified_diff(
                 original.splitlines(keepends=True),
                 updated.splitlines(keepends=True),
@@ -309,6 +354,12 @@ def cmd_fix(args):
                 tofile=f"b/{rel_display}",
             )
         )
+        diff_lines = []
+        for dl in raw_diff_lines:
+            if dl.endswith("\n"):
+                diff_lines.append(dl)
+            else:
+                diff_lines.append(dl + "\n\\ No newline at end of file\n")
         if not diff_lines:
             print("  Diff is empty.")
             continue

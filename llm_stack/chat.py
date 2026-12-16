@@ -37,18 +37,28 @@ def stream_chat(cfg, role, messages, think=None):
     )
     full_text = []
     stats = {}
+    stderr_tty = sys.stderr.isatty()
+
+    def _meta_line(text):
+        if stderr_tty:
+            print(f"\033[2m{text}\033[0m", file=sys.stderr, flush=True)
+        else:
+            print(text, file=sys.stderr, flush=True)
+
     try:
         with _urlopen(req, timeout=600.0) as r:
             backend = r.headers.get("X-LLM-Backend", "?")
             model = r.headers.get("X-LLM-Model", "?")
-            print(f"\033[2m[{role} -> {backend}:{model}]\033[0m", flush=True)
+            _meta_line(f"[{role} -> {backend}:{model}]")
             for line in r:
                 if not line.strip():
                     continue
-                chunk = json.loads(line.decode("utf-8"))
+                chunk = json.loads(line.decode("utf-8", errors="replace"))
+                if not isinstance(chunk, dict):
+                    continue
                 if chunk.get("error"):
                     raise RuntimeError(f"Error from {backend}:{model}: {chunk['error']}")
-                content = chunk.get("message", {}).get("content", "")
+                content = (chunk.get("message") or {}).get("content") or ""
                 if content:
                     sys.stdout.write(content)
                     sys.stdout.flush()
@@ -67,11 +77,13 @@ def stream_chat(cfg, role, messages, think=None):
         raise RuntimeError(f"Connection error to router at {rurl}: {exc.reason}") from exc
     except (http.client.HTTPException, json.JSONDecodeError, OSError) as exc:
         raise RuntimeError(f"Stream interrupted for '{role}': {exc}") from exc
+    if not stats:
+        raise RuntimeError(f"Stream truncated for '{role}': connection closed before completion marker")
     eval_count = stats.get("eval_count", 0)
     eval_ns = stats.get("eval_duration", 0)
     if eval_count and eval_ns:
         tps = eval_count / (eval_ns / 1e9)
-        print(f"\033[2m({eval_count} tokens @ {tps:.1f} tok/s)\033[0m")
+        _meta_line(f"({eval_count} tokens @ {tps:.1f} tok/s)")
     return "".join(full_text)
 
 
@@ -102,6 +114,7 @@ def cmd_test(target_roles):
 
     prompt = "Answer in exactly 2 short sentences: what is an SSH tunnel?"
     print(f"=== UNIFIED ROUTER BENCHMARK ({rurl}) ===\n")
+    failures = 0
     for role in target_roles:
         t0 = time.time()
         try:
@@ -119,24 +132,29 @@ def cmd_test(target_roles):
             eval_ns = body.get("eval_duration", 0)
             load_s = body.get("load_duration", 0) / 1e9
             tps = (eval_c / (eval_ns / 1e9)) if eval_ns else 0.0
-            ans = body.get("message", {}).get("content", "").strip().replace("\n", " ")
+            ans = ((body.get("message") or {}).get("content") or "").strip().replace("\n", " ")
             print(f"[{role}] -> {backend}:{model}")
             print(f"  Speed    : {tps:.1f} tok/s | Tokens : {eval_c} | Load : {load_s:.1f}s | Total : {wall:.1f}s")
             print(f"  Response : {ans[:180]}")
             print()
         except Exception as exc:
+            failures += 1
             print(f"[{role}] ERROR: {exc}\n")
 
     print("--- VRAM status after benchmark ---")
     for name, binfo in backends.items():
-        if not is_enabled(binfo):
+        if not is_enabled(binfo) or not binfo.get("url"):
             continue
-        ps = http_get_json(f"{binfo['url']}/api/ps")
-        for m in (ps or {}).get("models", []):
+        ps = http_get_json(f"{binfo['url'].rstrip('/')}/api/ps")
+        for m in ((ps or {}).get("models") or []):
+            if not isinstance(m, dict) or not m.get("name"):
+                continue
             size_gb = m.get("size", 0) / (1024**3)
             vram_gb = m.get("size_vram", 0) / (1024**3)
             pct = (vram_gb / size_gb * 100) if size_gb > 0 else 0
             print(f"  {name:14s} | {m['name']:30s} | {vram_gb:.1f}/{size_gb:.1f} GB VRAM ({pct:.0f}% GPU)")
+    if failures:
+        sys.exit(1)
 
 
 def cmd_warmup(roles):
@@ -194,12 +212,16 @@ def cmd_warmup(roles):
     for role in roles:
         print(f"Preloading '{role}'...", flush=True)
 
+    failures = 0
     if len(roles) == 1:
         try:
             role, backend, model = _warm_one(roles[0])
             print(f"  OK -> {backend}:{model} warm in memory.")
         except Exception as exc:
+            failures += 1
             print(f"  ERROR on {roles[0]}: {exc}")
+        if failures:
+            sys.exit(1)
         return
 
     with ThreadPoolExecutor(max_workers=len(roles)) as pool:
@@ -210,7 +232,10 @@ def cmd_warmup(roles):
                 _, backend, model = fut.result()
                 print(f"  [{role}] OK -> {backend}:{model} warm in memory.", flush=True)
             except Exception as exc:
+                failures += 1
                 print(f"  [{role}] ERROR: {exc}", flush=True)
+    if failures:
+        sys.exit(1)
 
 
 def _is_known_target(cfg, token):
@@ -219,8 +244,8 @@ def _is_known_target(cfg, token):
     if token in cfg.get("roles", {}) or token in cfg.get("pools", {}):
         return True
     if "/" in token:
-        prefix = token.split("/", 1)[0]
-        if prefix in cfg.get("backends", {}):
+        prefix, model = token.split("/", 1)
+        if prefix in cfg.get("backends", {}) and model.strip():
             return True
     return False
 

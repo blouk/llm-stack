@@ -283,6 +283,108 @@ class TestHardwareAutoConfig(unittest.TestCase):
             self.assertIn("nwi-deep", saved["pools"]["auto"]["targets"])
             self.assertIn("nwi-deep", saved["pools"]["auto-architect"]["targets"])
 
+    def test_quant_quality_prefers_q4_coder_over_iq3_xxs_and_keeps_batch_128_on_6gb_gpu(self):
+        hw_6gb_32ram = {"gpu": "RX 5600 XT", "vram_gb": 6.0, "ram_gb": 32.0, "gpu_vendor": "amd"}
+        # Constrained 6 GB discrete GPU spilling to 32 GB RAM must keep num_batch=128
+        self.assertEqual(
+            autoconfig.recommend_options(hw_6gb_32ram, {"size_gb": 17.5}),
+            {"num_ctx": 16384, "num_batch": 128},
+        )
+        cfg = {
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True},
+                "lou": {"type": "ssh", "node_role": "child", "enabled": True},
+            }
+        }
+        reports = {
+            "local": {
+                "hw": {"gpu": "RTX 3060 Ti", "vram_gb": 8.0, "ram_gb": 16.0, "gpu_vendor": "nvidia"},
+                "models": [
+                    {"name": "qwen3:8b-16k", "size_gb": 4.9, "params_b": 8.2, "has_tools": True, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+            "lou": {
+                "hw": hw_6gb_32ram,
+                "models": [
+                    {"name": "qwen4:35b-a3b-ud-iq3_xxs-16k", "size_gb": 14.5, "params_b": 35.0, "quant": "IQ3_XXS", "has_tools": True, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                    {"name": "qwen3-coder:30b-16k", "size_gb": 17.5, "params_b": 30.5, "quant": "Q4_K_M", "has_tools": True, "is_coder": True, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+        }
+        roles, pools, _, _ = autoconfig.build_recommended_config(cfg, reports, zero_swap=True)
+        self.assertEqual(roles["lou-deep"]["model"], "qwen3-coder:30b-16k")
+        self.assertEqual(roles["lou-deep"]["options"], {"num_ctx": 16384, "num_batch": 128})
+        self.assertNotIn("lou-deep", pools["auto-fast"]["targets"])
+
+    def test_zero_swap_three_node_cluster_balances_discrete_gpu_coder_and_unified_ram_deep(self):
+        cfg = {
+            "backends": {
+                "local": {"type": "local", "node_role": "parent", "enabled": True},
+                "lou": {"type": "ssh", "node_role": "child", "enabled": True},
+                "nwi-laptop": {"type": "ssh", "node_role": "child", "enabled": True},
+            }
+        }
+        reports = {
+            "local": {
+                "hw": {"gpu": "RTX 3060 Ti", "vram_gb": 8.0, "ram_gb": 16.0, "gpu_vendor": "nvidia"},
+                "models": [
+                    {"name": "qwen3:8b-16k", "size_gb": 4.9, "params_b": 8.2, "has_tools": True, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+            "lou": {
+                "hw": {"gpu": "RX 5600 XT", "vram_gb": 6.0, "ram_gb": 32.0, "gpu_vendor": "amd"},
+                "models": [
+                    {"name": "qwen3-coder:30b-16k", "size_gb": 17.5, "params_b": 30.5, "has_tools": True, "is_coder": True, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                    {"name": "qwen2.5-coder:7b-8k", "size_gb": 4.4, "params_b": 7.6, "has_tools": True, "is_coder": True, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+            "nwi-laptop": {
+                "hw": {"gpu": "HawkPoint2", "vram_gb": 1.0, "ram_gb": 29.5, "gpu_vendor": "amd"},
+                "models": [
+                    {"name": "glm-4.7-flash:16k", "size_gb": 17.7, "params_b": 29.9, "has_tools": True, "is_coder": False, "is_reasoner": False, "is_uncensored": False, "tps": None},
+                ],
+            },
+        }
+        roles, pools, _, _ = autoconfig.build_recommended_config(cfg, reports, zero_swap=True)
+        # All 3 tiers represented instead of collapsing both children into 'deep'
+        self.assertEqual(roles["chat-general"]["backend"], "local")
+        self.assertEqual(roles["lou-coder"]["backend"], "lou")
+        self.assertEqual(roles["nwi-laptop-deep"]["backend"], "nwi-laptop")
+        self.assertEqual(pools["auto-explore"]["targets"][0], "lou-coder")
+        self.assertEqual(pools["auto-architect"]["targets"][0], "nwi-laptop-deep")
+        self.assertNotIn("nwi-laptop-deep", pools["auto-fast"]["targets"])
+
+    def test_doctor_audits_duplicates_low_quant_and_heavy_auto_fast(self):
+        import io
+        from contextlib import redirect_stdout
+        from llm_stack import doctor, nodes
+
+        bad_cfg = {
+            "router_host": "127.0.0.1",
+            "router_port": 11400,
+            "backends": {
+                "local": {"type": "local", "enabled": True, "url": "http://127.0.0.1:11434"},
+            },
+            "roles": {
+                "r1": {"backend": "local", "model": "qwen4:35b-a3b-ud-iq3_xxs-16k", "options": {"num_ctx": 16384}, "tier": "deep", "params_b": 35.0},
+                "r2": {"backend": "local", "model": "qwen4:35b-a3b-ud-iq3_xxs-16k", "options": {"num_ctx": 16384}},
+            },
+            "pools": {
+                "auto": {"strategy": "smart", "targets": ["r1"]},
+                "auto-fast": {"strategy": "least-busy", "targets": ["r1"]},
+            },
+        }
+        buf = io.StringIO()
+        with mock.patch.object(nodes, "load_config", return_value=bad_cfg), \
+             mock.patch.object(nodes, "http_get_json", return_value=None), \
+             mock.patch.object(nodes, "http_is_up", return_value=False), \
+             redirect_stdout(buf):
+            doctor.cmd_doctor(fix=False)
+        out = buf.getvalue()
+        self.assertIn("Duplicate roles", out)
+        self.assertIn("ultra-low quantization", out)
+        self.assertIn("Pool 'auto-fast' includes heavy deep role", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,29 +75,32 @@ def execute_single_chunk_lenses(rurl, reviewers, standby_parent_revs, single_chu
 
     global_cancel = threading.Event()
     failed_lenses = []
+    pool = ThreadPoolExecutor(max_workers=n)
+    interrupted = False
     try:
-        with ThreadPoolExecutor(max_workers=n) as pool:
-            fut_map = {
-                pool.submit(run_one_chunk, rurl, rev, lt, sp, single_chunk["text"], args, single_chunk["label"], idx, global_cancel): (rev, lt, sp, idx)
-                for idx, (rev, lt, sp) in enumerate(tasks)
-            }
-            for fut in as_completed(fut_map):
-                rev, lt, sp, idx = fut_map[fut]
-                try:
-                    res = fut.result()
-                    results.append(res)
-                    print(f"  [OK] {res['node']:10s} ({res['target']}) | {res['lens']} | {res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)", flush=True)
-                except RequestCancelled:
-                    pass
-                except Exception as exc:
-                    failed_nodes.add(rev["node"])
-                    failed_lenses.append((lt, sp, idx))
-                    print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
+        fut_map = {
+            pool.submit(run_one_chunk, rurl, rev, lt, sp, single_chunk["text"], args, single_chunk["label"], idx, global_cancel): (rev, lt, sp, idx)
+            for idx, (rev, lt, sp) in enumerate(tasks)
+        }
+        for fut in as_completed(fut_map):
+            rev, lt, sp, idx = fut_map[fut]
+            try:
+                res = fut.result()
+                results.append(res)
+                print(f"  [OK] {res['node']:10s} ({res['target']}) | {res['lens']} | {res['tokens']} tok @ {res['tps']:.1f} tok/s ({res['wall']:.1f}s)", flush=True)
+            except RequestCancelled:
+                pass
+            except Exception as exc:
+                failed_nodes.add(rev["node"])
+                failed_lenses.append((lt, sp, idx))
+                print(f"  [ERR] {rev['node']} ({rev['target']}): {exc}", flush=True)
     except KeyboardInterrupt:
+        interrupted = True
         global_cancel.set()
         raise
     finally:
         global_cancel.set()
+        pool.shutdown(wait=not interrupted, cancel_futures=interrupted)
 
     if failed_lenses:
         fallback_rev = None
@@ -127,21 +130,28 @@ def execute_work_stealing_chunks(rurl, reviewers, standby_parent_revs, chunks, s
         print(f"  - {rev['node']:10s} | {rev['target']:16s} ({rev['model']}, ctx={rev['ctx']}) [worker]")
     print(f"\nDispatching {len(chunks)} chunks across {n} node(s) (dynamic work-stealing)...", flush=True)
 
-    pending = [{"idx": idx, "chunk": ch, "attempts": 0, "avoid_nodes": set()} for idx, ch in enumerate(chunks)]
-    in_flight, results_by_idx, completed_walls, completed_by_node = {}, {}, [], {}
+    pending = [{"idx": idx, "chunk": ch, "attempts": 0, "avoid_workers": set()} for idx, ch in enumerate(chunks)]
+    in_flight, results_by_idx, completed_walls, completed_by_worker = {}, {}, [], {}
     cond = threading.Condition()
+    worker_seq = [0]
+    active_worker_ids = set()
     active_threads, total_workers, standby_activated, stop_flag = [n], [n], [False], [False]
     total_chunks = len(chunks)
     hedge_min = 30.0 if args.deep else 12.0
     hedge_max = 90.0 if args.deep else 45.0
     threads = []
 
+    def _next_worker_id(rev):
+        wid = f"w{worker_seq[0]}:{rev['node']}:{rev['target']}"
+        worker_seq[0] += 1
+        return wid
+
     def _cancel_all_in_flight():
         for infl in in_flight.values():
             for ev in infl.get("cancels", {}).values():
                 ev.set()
 
-    def _worker(rev):
+    def _worker(rev, wid):
         my_node = rev["node"]
         decremented, consecutive_errs = False, 0
         try:
@@ -159,7 +169,7 @@ def execute_work_stealing_chunks(rurl, reviewers, standby_parent_revs, chunks, s
                             if cand["idx"] in results_by_idx:
                                 pending.pop(pos)
                                 continue
-                            if my_node not in cand["avoid_nodes"]:
+                            if wid not in cand["avoid_workers"]:
                                 pick_pos = pos
                                 break
                             pos += 1
@@ -168,19 +178,26 @@ def execute_work_stealing_chunks(rurl, reviewers, standby_parent_revs, chunks, s
                             my_cancel = threading.Event()
                             in_flight[job["idx"]] = {
                                 "job": job, "node": my_node, "started": time_mod.monotonic(),
-                                "hedged": False, "active_nodes": {my_node}, "cancels": {my_node: my_cancel},
+                                "hedged": False, "active_workers": {wid}, "cancels": {wid: my_cancel},
                             }
                             break
-                        if (not pending and not in_flight) or (pending and not in_flight and active_threads[0] <= 1):
-                            return
-                        if not pending and completed_by_node.get(my_node, 0) > 0 and in_flight:
+                        if not in_flight:
+                            if not pending:
+                                return
+                            any_eligible = any(
+                                any(aw not in p["avoid_workers"] for aw in active_worker_ids)
+                                for p in pending
+                            )
+                            if not any_eligible:
+                                return
+                        if not pending and completed_by_worker.get(wid, 0) > 0 and in_flight:
                             now = time_mod.monotonic()
                             sorted_walls = sorted(completed_walls)
                             median_wall = sorted_walls[len(sorted_walls) // 2] if sorted_walls else 5.0
                             hedge_after = max(hedge_min, min(hedge_max, median_wall * 4.0))
                             oldest_idx, oldest_elapsed = None, 0.0
                             for c_idx, info in in_flight.items():
-                                if not info["hedged"] and my_node not in info["active_nodes"] and c_idx not in results_by_idx and my_node not in info["job"]["avoid_nodes"]:
+                                if not info["hedged"] and wid not in info["active_workers"] and c_idx not in results_by_idx and wid not in info["job"]["avoid_workers"]:
                                     elapsed = now - info["started"]
                                     if elapsed >= hedge_after and elapsed > oldest_elapsed:
                                         oldest_elapsed, oldest_idx = elapsed, c_idx
@@ -188,8 +205,8 @@ def execute_work_stealing_chunks(rurl, reviewers, standby_parent_revs, chunks, s
                                 info = in_flight[oldest_idx]
                                 info["hedged"] = True
                                 my_cancel = threading.Event()
-                                info["active_nodes"].add(my_node)
-                                info["cancels"][my_node] = my_cancel
+                                info["active_workers"].add(wid)
+                                info["cancels"][wid] = my_cancel
                                 job, rescued_from = info["job"], info["node"]
                                 break
                         cond.wait(timeout=1.0)
@@ -208,7 +225,7 @@ def execute_work_stealing_chunks(rurl, reviewers, standby_parent_revs, chunks, s
                                     if ev is not my_cancel:
                                         ev.set()
                             completed_walls.append(res["wall"])
-                            completed_by_node[my_node] = completed_by_node.get(my_node, 0) + 1
+                            completed_by_worker[wid] = completed_by_worker.get(wid, 0) + 1
                             done_n = len(results_by_idx)
                             if done_n >= total_chunks:
                                 stop_flag[0] = True
@@ -224,44 +241,47 @@ def execute_work_stealing_chunks(rurl, reviewers, standby_parent_revs, chunks, s
                             stale = True
                             infl = in_flight.get(job["idx"])
                             if infl:
-                                infl["active_nodes"].discard(my_node)
-                                infl["cancels"].pop(my_node, None)
-                                if not infl["active_nodes"]:
+                                infl["active_workers"].discard(wid)
+                                infl["cancels"].pop(wid, None)
+                                if not infl["active_workers"]:
                                     in_flight.pop(job["idx"], None)
                         else:
                             consecutive_errs += 1
-                            job["avoid_nodes"].add(my_node)
+                            job["avoid_workers"].add(wid)
                             infl = in_flight.get(job["idx"])
                             still_active_elsewhere = False
                             if infl:
-                                infl["active_nodes"].discard(my_node)
-                                infl["cancels"].pop(my_node, None)
-                                if infl["active_nodes"]:
-                                    infl["node"] = next(iter(infl["active_nodes"]))
-                                    infl["hedged"] = len(infl["active_nodes"]) > 1
+                                infl["active_workers"].discard(wid)
+                                infl["cancels"].pop(wid, None)
+                                if infl["active_workers"]:
+                                    infl["hedged"] = len(infl["active_workers"]) > 1
                                     still_active_elsewhere = True
                                 else:
                                     in_flight.pop(job["idx"], None)
                             failed_nodes.add(my_node)
                             if active_threads[0] <= 1 and standby_parent_revs and not standby_activated[0]:
                                 standby_activated[0] = True
-                                spawn_standby = list(standby_parent_revs)
+                                for s_rev in standby_parent_revs:
+                                    s_wid = _next_worker_id(s_rev)
+                                    active_worker_ids.add(s_wid)
+                                    spawn_standby.append((s_rev, s_wid))
                                 active_threads[0] += len(spawn_standby)
                                 total_workers[0] += len(spawn_standby)
-                            if not still_active_elsewhere and len(job["avoid_nodes"]) < total_workers[0] and active_threads[0] > 1:
+                            if not still_active_elsewhere and len(job["avoid_workers"]) < total_workers[0] and active_threads[0] > 1:
                                 job["attempts"] += 1
                                 pending.append(job)
                                 requeued = True
                             if active_threads[0] > 1 or consecutive_errs >= 2:
                                 active_threads[0] = max(0, active_threads[0] - 1)
+                                active_worker_ids.discard(wid)
                                 decremented = True
                                 retire_worker = True
                             cond.notify_all()
                     if spawn_standby:
                         new_threads = []
-                        for s_rev in spawn_standby:
+                        for s_rev, s_wid in spawn_standby:
                             print(f"  [failover] Child workers failed in offload mode; activating parent '{s_rev['node']}' ({s_rev['target']})...", flush=True)
-                            new_threads.append(threading.Thread(target=_worker, args=(s_rev,), daemon=True))
+                            new_threads.append(threading.Thread(target=_worker, args=(s_rev, s_wid), daemon=True))
                         with cond:
                             threads.extend(new_threads)
                         for st_thread in new_threads:
@@ -274,11 +294,16 @@ def execute_work_stealing_chunks(rurl, reviewers, standby_parent_revs, chunks, s
                         return
         finally:
             with cond:
+                active_worker_ids.discard(wid)
                 if not decremented:
                     active_threads[0] = max(0, active_threads[0] - 1)
                 cond.notify_all()
 
-    initial_threads = [threading.Thread(target=_worker, args=(rev,), daemon=True) for rev in reviewers]
+    initial_threads = []
+    for rev in reviewers:
+        wid = _next_worker_id(rev)
+        active_worker_ids.add(wid)
+        initial_threads.append(threading.Thread(target=_worker, args=(rev, wid), daemon=True))
     with cond:
         threads.extend(initial_threads)
     for t in initial_threads:

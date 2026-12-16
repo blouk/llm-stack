@@ -12,6 +12,7 @@ from ..core import (
 )
 from ..model_catalog import (
     infer_has_tools,
+    infer_has_vision,
     infer_model_tier,
     parse_param_size_b,
     resolve_route_in_config,
@@ -20,7 +21,7 @@ from .state import (
     DEFAULT_STATE,
     STICKY_WAIT_SECONDS,
     acquire_backend,
-    backend_speed_cost,
+    candidate_speed_cost,
     is_model_warm,
     lookup_prefix_affinity,
     rt_attr,
@@ -44,6 +45,10 @@ def infer_candidate_meta(cfg, target, bname, real_model, opts):
         model_name=real_model,
         default_optimistic=not isinstance(caps, list),
     )
+    has_vision = infer_has_vision(
+        capabilities=caps if isinstance(caps, list) else None,
+        model_name=real_model,
+    )
 
     params_b = role.get("params_b")
     if params_b is None:
@@ -57,6 +62,7 @@ def infer_candidate_meta(cfg, target, bname, real_model, opts):
     return {
         "num_ctx": ctx,
         "has_tools": has_tools,
+        "has_vision": has_vision,
         "params_b": params_b,
         "tier": tier,
         "is_coder": ("coder" in low or "code" in low),
@@ -147,6 +153,7 @@ def rank_pool_locked(
     """Rank pool candidates under state.state_lock. Caller MUST hold state.state_lock."""
     est_tokens = req_info.get("est_tokens", 0)
     has_tools = bool(req_info.get("has_tools", False))
+    has_images = bool(req_info.get("has_images", False))
     intent = req_info.get("intent", "general")
 
     now = time.monotonic()
@@ -174,6 +181,14 @@ def rank_pool_locked(
             ctx_filtered = False
             ctx_soft_fallback = False
             tools_filtered = False
+            vision_filtered = False
+
+            if has_images:
+                vision_ok = [item for item in eligible if item[2].get("has_vision")]
+                if vision_ok:
+                    if len(vision_ok) < len(eligible):
+                        vision_filtered = True
+                    eligible = vision_ok
 
             if has_tools:
                 tool_ok = [item for item in eligible if item[2]["has_tools"]]
@@ -204,15 +219,20 @@ def rank_pool_locked(
                 inflight = state.in_flight.get(bn, 0)
                 max_conc = meta_i["max_concurrency"]
                 loaded = state.vram_loaded.get(bn) or set()
-                speed_cost = backend_speed_cost(state.metrics.get(bn))
+                speed_cost = candidate_speed_cost(bn, rm, state=state)
                 nrole = meta_i.get("node_role", "child")
 
                 score = 0.0
                 tags = [f"smart:{intent}"]
+                if vision_filtered:
+                    tags.append("vision")
                 if ctx_filtered:
                     tags.append(f"ctx-max={meta_i['num_ctx']}" if ctx_soft_fallback else f"ctx>={meta_i['num_ctx']}")
                 if tools_filtered:
                     tags.append("tools")
+                if not has_images and meta_i.get("tier") == "vision":
+                    score -= 25.0
+                    tags.append("vision-standby")
 
                 is_kv_hit = aff_hit is not None and aff_hit == (bn, rm)
                 if is_kv_hit and not (offload_eligible and nrole == "parent"):
@@ -221,7 +241,10 @@ def rank_pool_locked(
                     if inflight >= max_conc:
                         sticky_target = (bn, max_conc)
 
-                if is_model_warm(loaded, rm):
+                warm_hit = is_model_warm(loaded, rm)
+                if not warm_hit and meta_i.get("num_ctx"):
+                    warm_hit = is_model_warm(loaded, baked_ctx_model_name(rm, meta_i["num_ctx"]))
+                if warm_hit:
                     score += 25.0
                     tags.append("warm")
                 elif loaded and meta_i["vram_constrained"]:
@@ -292,8 +315,12 @@ def rank_pool_locked(
                 saturated = 1 if inflight >= meta_i["max_concurrency"] else 0
                 nrole = meta_i.get("node_role", "child")
                 role_rank = (0 if nrole == "child" else 1) if offload_pool else 0
-                speed_cost = backend_speed_cost(state.metrics.get(bn))
-                warm_bonus = -4.0 if is_model_warm(state.vram_loaded.get(bn) or set(), rm) else 0.0
+                speed_cost = candidate_speed_cost(bn, rm, state=state)
+                loaded_f = state.vram_loaded.get(bn) or set()
+                warm_f = is_model_warm(loaded_f, rm) or (
+                    bool(meta_i.get("num_ctx")) and is_model_warm(loaded_f, baked_ctx_model_name(rm, meta_i["num_ctx"]))
+                )
+                warm_bonus = -4.0 if warm_f else 0.0
                 is_kv_hit = aff_hit == (bn, rm)
                 kv_bonus = -2.5 if is_kv_hit else 0.0
                 if is_kv_hit and saturated and not (offload_pool and nrole == "parent"):
@@ -330,22 +357,23 @@ def rank_pool_locked(
                 for _, cand_i, _ in rotated:
                     reasons[(cand_i[0], cand_i[2])] = "round-robin"
 
-        else:  # failover
-            ordered = []
-            if offload_pool:
-                for _, cand_i, meta_i in healthy:
-                    if meta_i.get("node_role") == "child":
-                        reasons[(cand_i[0], cand_i[2])] = "failover+offload"
-                        ordered.append(cand_i)
-                for _, cand_i, meta_i in healthy:
-                    if meta_i.get("node_role") != "child":
-                        reasons[(cand_i[0], cand_i[2])] = "failover+parent-reserve"
-                        ordered.append(cand_i)
-            else:
-                for _, cand_i, _ in healthy:
-                    bn, _, rm, _ = cand_i
-                    reasons[(bn, rm)] = "failover"
-                    ordered.append(cand_i)
+        else:  # failover (saturation-aware: spills to next healthy idle target before queuing)
+            keyed = []
+            for idx_i, cand_i, meta_i in healthy:
+                bn, _, rm, _ = cand_i
+                inflight = state.in_flight.get(bn, 0)
+                saturated = 1 if inflight >= meta_i["max_concurrency"] else 0
+                nrole = meta_i.get("node_role", "child")
+                role_rank = (0 if nrole == "child" else 1) if offload_pool else 0
+                tag = "failover"
+                if offload_pool:
+                    tag += "+offload" if nrole == "child" else "+parent-reserve"
+                if saturated:
+                    tag += "+busy"
+                reasons[(bn, rm)] = tag
+                keyed.append(((role_rank, saturated, idx_i), cand_i))
+            keyed.sort(key=lambda x: x[0])
+            ordered = [item[1] for item in keyed]
 
     if cooling:
         cooling.sort(key=lambda item: (item[0], item[1]))
@@ -454,12 +482,16 @@ def resolve_and_acquire_first(cfg, requested_model, req_info=None, state=DEFAULT
             if healthy_bs and all(state.in_flight.get(b, 0) >= max_conc_by_b.get(b, 1) for b in healthy_bs):
                 deadline = time.monotonic() + wait_budget
                 did_wait = False
-                while all(
-                    state.in_flight.get(b, 0) >= max_conc_by_b.get(b, 1)
-                    for b in healthy_bs
-                    if state.unhealthy_until.get(b, 0.0) <= time.monotonic()
-                ):
-                    remaining = deadline - time.monotonic()
+                while True:
+                    now_wait = time.monotonic()
+                    still_healthy = [
+                        b for b in healthy_bs if state.unhealthy_until.get(b, 0.0) <= now_wait
+                    ]
+                    if not still_healthy or not all(
+                        state.in_flight.get(b, 0) >= max_conc_by_b.get(b, 1) for b in still_healthy
+                    ):
+                        break
+                    remaining = deadline - now_wait
                     if remaining <= 0:
                         break
                     did_wait = True
@@ -492,7 +524,7 @@ def maybe_promote_v1_baked_model(bname, real_model, default_opts, state=DEFAULT_
     with state.state_lock:
         installed = state.installed_models.get(bname)
         warm = state.vram_loaded.get(bname)
-    for pool_set in (installed, warm):
-        if pool_set and is_model_warm(pool_set, baked_cand):
-            return baked_cand
+        for pool_set in (installed, warm):
+            if pool_set and is_model_warm(pool_set, baked_cand):
+                return baked_cand
     return real_model

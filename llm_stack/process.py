@@ -77,6 +77,8 @@ def _is_zombie_pid(pid):
 
 
 def pid_alive(pid, is_zombie_fn=None):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except OSError:
@@ -87,6 +89,8 @@ def pid_alive(pid, is_zombie_fn=None):
 
 def _pid_matches_expected(pid, expected_substr):
     """On Linux, verify /proc/<pid>/cmdline executable matches the expected process to guard against PID reuse."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     if not expected_substr:
         return True
     cmdline_path = f"/proc/{pid}/cmdline"
@@ -121,7 +125,8 @@ def _pid_matches_expected(pid, expected_substr):
                 return target in tok
         return False
     except OSError:
-        return True
+        # Only fall back to permissive matching on non-Linux systems lacking /proc
+        return not os.path.isdir("/proc")
 
 
 def _infer_expected_process(pid_filename):
@@ -144,6 +149,8 @@ def read_pidfile_alive(run_dir, pid_filename, expected_substr=None, alive_fn=Non
             pid = int(pf.read().strip())
     except Exception:
         return None
+    if pid <= 0:
+        return None
     expected = expected_substr if expected_substr is not None else _infer_expected_process(pid_filename)
     chk_alive = alive_fn or pid_alive
     chk_match = match_fn or _pid_matches_expected
@@ -160,6 +167,8 @@ def stop_pidfile(run_dir, label, pid_filename, expected_substr=None, alive_fn=No
         with open(path, "r", encoding="utf-8") as pf:
             pid = int(pf.read().strip())
     except Exception:
+        pid = None
+    if not isinstance(pid, int) or pid <= 0:
         try:
             os.remove(path)
         except OSError:

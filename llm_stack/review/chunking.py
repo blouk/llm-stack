@@ -83,12 +83,12 @@ def _iter_directory_files(dirpath, exts=None):
         probe = subp.run(["git", "-C", abs_dir, "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
         if probe.returncode == 0 and probe.stdout.strip() == "true":
             ls_proc = subp.run(
-                ["git", "-C", abs_dir, "ls-files", "--cached", "--others", "--exclude-standard"],
+                ["git", "-C", abs_dir, "-c", "core.quotePath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                 capture_output=True,
                 text=True,
             )
             if ls_proc.returncode == 0:
-                rel_paths = [p for p in ls_proc.stdout.splitlines() if p.strip()]
+                rel_paths = [p for p in ls_proc.stdout.split("\0") if p.strip()]
     except FileNotFoundError:
         rel_paths = None
 
@@ -102,7 +102,7 @@ def _iter_directory_files(dirpath, exts=None):
     results = []
     for rel in sorted(set(rel_paths)):
         full = os.path.join(abs_dir, rel)
-        if not os.path.isfile(full):
+        if os.path.islink(full) or not os.path.isfile(full):
             continue
         if norm_exts is not None and os.path.splitext(rel.lower())[1] not in norm_exts:
             continue
@@ -265,9 +265,15 @@ def _get_uncommitted_diff():
     return ("git diff", "\n".join(parts)) if parts else None
 
 
+def _is_safe_git_ref(ref):
+    return bool(ref) and not ref.strip().startswith("-")
+
+
 def _try_resolve_git_target(target):
+    if not _is_safe_git_ref(target):
+        return None
     if ".." in target:
-        proc = _git_call(["diff", target])
+        proc = _git_call(["diff", "--end-of-options", target])
         return (f"git diff {target}", proc.stdout.strip()) if (proc is not None and proc.returncode == 0) else None
 
     is_branch = any(
@@ -275,17 +281,17 @@ def _try_resolve_git_target(target):
         for ref_p in (f"refs/heads/{target}", f"refs/remotes/origin/{target}")
     )
     if is_branch:
-        proc = _git_call(["diff", f"{target}...HEAD"])
+        proc = _git_call(["diff", "--end-of-options", f"{target}...HEAD"])
         if proc is not None and proc.returncode == 0 and proc.stdout.strip():
             return f"git diff {target}...HEAD", proc.stdout.strip()
-        show = _git_call(["show", "--patch", "--format=", target])
+        show = _git_call(["show", "--patch", "--format=", "--end-of-options", target])
         if show is not None and show.returncode == 0 and show.stdout.strip():
             return f"git commit {target}", show.stdout.strip()
         return None
 
     rev_chk = _git_call(["rev-parse", "--verify", "--quiet", f"{target}^{{commit}}"])
     if rev_chk is not None and rev_chk.returncode == 0:
-        show = _git_call(["show", "--patch", "--format=", target])
+        show = _git_call(["show", "--patch", "--format=", "--end-of-options", target])
         if show is not None and show.returncode == 0 and show.stdout.strip():
             return f"git commit {target}", show.stdout.strip()
     return None
@@ -329,7 +335,10 @@ def _collect_review_items(args):
 
     if getattr(args, "branch", None):
         ref = args.branch
-        proc = _git_call(["diff", f"{ref}...HEAD"])
+        if not _is_safe_git_ref(ref):
+            print(f"Error: invalid git branch/ref '{ref}' (must not start with '-').")
+            sys.exit(1)
+        proc = _git_call(["diff", "--end-of-options", f"{ref}...HEAD"])
         if proc is None or proc.returncode != 0:
             print(f"Error: git diff {ref}...HEAD failed: {proc.stderr.strip() if proc else 'git unavailable'}")
             sys.exit(1)
@@ -340,7 +349,10 @@ def _collect_review_items(args):
 
     if getattr(args, "commit", None):
         rev = args.commit
-        proc = _git_call(["show", "--patch", "--format=", rev])
+        if not _is_safe_git_ref(rev):
+            print(f"Error: invalid git commit '{rev}' (must not start with '-').")
+            sys.exit(1)
+        proc = _git_call(["show", "--patch", "--format=", "--end-of-options", rev])
         if proc is None or proc.returncode != 0:
             print(f"Error: git show {rev} failed: {proc.stderr.strip() if proc else 'git unavailable'}")
             sys.exit(1)
@@ -349,6 +361,7 @@ def _collect_review_items(args):
             sys.exit(1)
         items.append((f"git commit {rev}", proc.stdout.strip()))
 
+    max_file_bytes = 2 * 1024 * 1024
     seen_paths = set()
     for target in args.files:
         if target == "-":
@@ -361,6 +374,12 @@ def _collect_review_items(args):
             for rel, full in dir_files:
                 if full in seen_paths:
                     continue
+                try:
+                    if os.path.getsize(full) > max_file_bytes:
+                        print(f"[skip] Large file ignored (>{max_file_bytes // (1024 * 1024)} MB): '{rel}'")
+                        continue
+                except OSError:
+                    continue
                 seen_paths.add(full)
                 with open(full, "r", encoding="utf-8", errors="replace") as f:
                     numbered = "\n".join(f"{idx:4d} | {line}" for idx, line in enumerate(f.read().splitlines(), 1))
@@ -372,6 +391,12 @@ def _collect_review_items(args):
                 continue
             if _is_binary_file(full):
                 print(f"[skip] Binary file ignored: '{target}'")
+                continue
+            try:
+                if os.path.getsize(full) > max_file_bytes:
+                    print(f"[skip] Large file ignored (>{max_file_bytes // (1024 * 1024)} MB): '{target}'")
+                    continue
+            except OSError:
                 continue
             seen_paths.add(full)
             with open(full, "r", encoding="utf-8", errors="replace") as f:

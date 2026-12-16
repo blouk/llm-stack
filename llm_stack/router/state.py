@@ -15,6 +15,7 @@ from ..core import CONFIG_PATH, EXAMPLE_CONFIG_PATH, LOG_DIR, RUN_DIR, normalize
 
 COOLDOWN_SECONDS = 15.0
 CONNECT_TIMEOUT = 5.0
+TTFT_TIMEOUT = float(os.environ.get("LLM_STACK_TTFT_TIMEOUT", "180.0"))
 READ_TIMEOUT = 600.0
 EMA_ALPHA = 0.3
 STICKY_WAIT_SECONDS = float(os.environ.get("LLM_STACK_STICKY_WAIT", "2.0"))
@@ -22,13 +23,18 @@ PREFIX_AFFINITY_TTL = float(os.environ.get("LLM_STACK_AFFINITY_TTL", "600"))
 PREFIX_AFFINITY_MAX = 256
 VRAM_POLL_INTERVAL = float(os.environ.get("LLM_STACK_VRAM_POLL", "4"))
 VRAM_POLL_FAIL_THRESHOLD = max(1, int(os.environ.get("LLM_STACK_VRAM_FAIL_THRESHOLD", "2")))
+TAGS_REFRESH_INTERVAL = float(os.environ.get("LLM_STACK_TAGS_REFRESH", "60"))
 WATCHDOG_INTERVAL = float(os.environ.get("LLM_STACK_WATCHDOG_INTERVAL", "30"))
 WATCHDOG_MAX_BACKOFF = float(os.environ.get("LLM_STACK_WATCHDOG_MAX_BACKOFF", "300"))
+TUNNEL_STUCK_FAILS = max(3, int(os.environ.get("LLM_STACK_TUNNEL_STUCK_FAILS", "6")))
 MAX_REQUEST_BODY_BYTES = int(os.environ.get("LLM_STACK_MAX_BODY_BYTES", str(64 * 1024 * 1024)))
 CORS_ALLOW_ORIGIN = os.environ.get("LLM_STACK_CORS_ORIGIN", "").strip()
 
 _DEEP_INTENT_RE = re.compile(
-    r"\b(architect\w*|design|refactor\w*|review|plan|debug|concurrency|race condition|deadlock|security audit|migration)\b",
+    r"\b("
+    r"architect\w*|design|refactor\w*|review|plan|debug|concurrency|race condition|deadlock|security audit|migration|"
+    r"conception|revue|s[eé]curit[eé]|d[eé]bog\w*|optimis\w*|audit"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -52,11 +58,13 @@ class RouterState:
         self.rr_counters = {}
         self.unhealthy_until = {}
         self.metrics = {}
+        self.model_metrics = {}
         self.recent_requests = deque(maxlen=50)
         self.vram_online = {}
         self.vram_fail_counts = {}
         self.vram_loaded = {}
         self.installed_models = {}
+        self.tags_refreshed_at = {}
         self.prefix_affinity = OrderedDict()
         self.watchdog_lock = threading.Lock()
         self.watchdog_procs = {}
@@ -69,11 +77,13 @@ class RouterState:
             self.rr_counters.clear()
             self.unhealthy_until.clear()
             self.metrics.clear()
+            self.model_metrics.clear()
             self.recent_requests.clear()
             self.vram_online.clear()
             self.vram_fail_counts.clear()
             self.vram_loaded.clear()
             self.installed_models.clear()
+            self.tags_refreshed_at.clear()
             self.prefix_affinity.clear()
         with self.watchdog_lock:
             self.tunnel_last_retry.clear()
@@ -192,6 +202,7 @@ def record_installed_models(bname, model_names, state=DEFAULT_STATE):
         return
     with state.state_lock:
         state.installed_models[bname] = set(model_names)
+        state.tags_refreshed_at[bname] = time.monotonic()
 
 
 def mark_unhealthy(bname, cooldown=COOLDOWN_SECONDS, state=DEFAULT_STATE):
@@ -309,11 +320,26 @@ def extract_prefix_hash(body, headers=None):
     return None
 
 
+def _msg_has_images(msg):
+    if msg.get("images"):
+        return True
+    content = msg.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "").lower()
+            if itype in ("image_url", "input_image", "image") or "image_url" in item:
+                return True
+    return False
+
+
 def inspect_request(body, headers=None):
-    """Inspect request payload in <1ms to extract token estimate, tool requirement, intent, and prefix hash."""
+    """Inspect request payload in <1ms to extract token estimate, tool/image requirements, intent, and prefix hash."""
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
     tools = body.get("tools") or body.get("functions") or []
     has_tools = bool(tools)
+    has_images = bool(body.get("images"))
 
     total_chars = 0
     last_user_text = ""
@@ -323,6 +349,8 @@ def inspect_request(body, headers=None):
         for m in messages:
             if not isinstance(m, dict):
                 continue
+            if not has_images and _msg_has_images(m):
+                has_images = True
             txt = _msg_text(m)
             total_chars += len(txt)
             if m.get("tool_calls"):
@@ -361,9 +389,46 @@ def inspect_request(body, headers=None):
     return {
         "est_tokens": est_tokens,
         "has_tools": has_tools,
+        "has_images": has_images,
         "tool_count": len(tools) if isinstance(tools, list) else 0,
         "intent": intent,
         "prefix_hash": extract_prefix_hash(body, headers),
+    }
+
+
+def _update_metric_bucket(bucket, status, is_err, latency_s, ttft_s, resp_bytes, is_stream, model, now_str):
+    bucket["requests"] += 1
+    if is_err:
+        bucket["errors"] += 1
+    elif status is not None and 200 <= status < 400 and latency_s is not None:
+        prev = bucket["ema_latency_s"]
+        bucket["ema_latency_s"] = latency_s if prev is None else (EMA_ALPHA * latency_s + (1.0 - EMA_ALPHA) * prev)
+        # Only update ema_ttft_s when ttft_s is a real TTFT (streaming or explicit caller measurement);
+        # non-streaming Ollama responses return HTTP headers only after full generation completes.
+        if ttft_s is not None and is_stream is not False:
+            prev_t = bucket["ema_ttft_s"]
+            bucket["ema_ttft_s"] = ttft_s if prev_t is None else (EMA_ALPHA * ttft_s + (1.0 - EMA_ALPHA) * prev_t)
+            gen_s = latency_s - ttft_s
+            if resp_bytes is not None and resp_bytes >= 256 and gen_s >= 0.05:
+                bps = resp_bytes / gen_s
+                prev_b = bucket.get("ema_stream_bps")
+                bucket["ema_stream_bps"] = bps if prev_b is None else (EMA_ALPHA * bps + (1.0 - EMA_ALPHA) * prev_b)
+    bucket["last_status"] = status
+    if model:
+        bucket["last_model"] = model
+    bucket["last_ts"] = now_str
+
+
+def _new_metric_bucket():
+    return {
+        "requests": 0,
+        "errors": 0,
+        "ema_latency_s": None,
+        "ema_ttft_s": None,
+        "ema_stream_bps": None,
+        "last_status": None,
+        "last_model": None,
+        "last_ts": None,
     }
 
 
@@ -378,42 +443,19 @@ def record_metric(
     pool=None,
     reason=None,
     resp_bytes=None,
+    is_stream=None,
     state=DEFAULT_STATE,
 ):
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
     is_err = status is None or status >= 500
     with state.state_lock:
-        m = state.metrics.setdefault(
-            bname,
-            {
-                "requests": 0,
-                "errors": 0,
-                "ema_latency_s": None,
-                "ema_ttft_s": None,
-                "ema_stream_bps": None,
-                "last_status": None,
-                "last_model": None,
-                "last_ts": None,
-            },
-        )
-        m["requests"] += 1
-        if is_err:
-            m["errors"] += 1
-        elif status is not None and 200 <= status < 400 and latency_s is not None:
-            prev = m["ema_latency_s"]
-            m["ema_latency_s"] = latency_s if prev is None else (EMA_ALPHA * latency_s + (1.0 - EMA_ALPHA) * prev)
-            if ttft_s is not None:
-                prev_t = m["ema_ttft_s"]
-                m["ema_ttft_s"] = ttft_s if prev_t is None else (EMA_ALPHA * ttft_s + (1.0 - EMA_ALPHA) * prev_t)
-                gen_s = latency_s - ttft_s
-                if resp_bytes is not None and resp_bytes >= 256 and gen_s >= 0.05:
-                    bps = resp_bytes / gen_s
-                    prev_b = m.get("ema_stream_bps")
-                    m["ema_stream_bps"] = bps if prev_b is None else (EMA_ALPHA * bps + (1.0 - EMA_ALPHA) * prev_b)
-        m["last_status"] = status
+        m = state.metrics.setdefault(bname, _new_metric_bucket())
+        _update_metric_bucket(m, status, is_err, latency_s, ttft_s, resp_bytes, is_stream, model, now_str)
+
         if model:
-            m["last_model"] = model
-        m["last_ts"] = now_str
+            mkey = (bname, normalize_model_name(model))
+            mm = state.model_metrics.setdefault(mkey, _new_metric_bucket())
+            _update_metric_bucket(mm, status, is_err, latency_s, ttft_s, resp_bytes, is_stream, model, now_str)
 
         if path is not None:
             state.recent_requests.append(
@@ -425,7 +467,7 @@ def record_metric(
                     "backend": bname,
                     "model": model,
                     "status": status,
-                    "ttft_s": round(ttft_s, 3) if ttft_s is not None else None,
+                    "ttft_s": round(ttft_s, 3) if (ttft_s is not None and is_stream is not False) else None,
                     "latency_s": round(latency_s, 3) if latency_s is not None else None,
                     "reason": reason,
                 }
@@ -450,6 +492,19 @@ def backend_speed_cost(metrics_entry):
     bps = metrics_entry.get("ema_stream_bps")
     tps_bonus = min(1.2, float(bps) / 400.0) if bps else 0.0
     return max(0.05, base - tps_bonus)
+
+
+def candidate_speed_cost(bname, model_name=None, state=DEFAULT_STATE):
+    """
+    Look up responsiveness cost preferring per-(backend, model) metrics when available,
+    falling back to aggregate backend metrics so heavy 30B runs do not poison fast 7B models on the same host.
+    Caller MUST hold state.state_lock.
+    """
+    if model_name:
+        mm = state.model_metrics.get((bname, normalize_model_name(model_name)))
+        if mm and (mm.get("ema_ttft_s") is not None or mm.get("ema_latency_s") is not None):
+            return backend_speed_cost(mm)
+    return backend_speed_cost(state.metrics.get(bname))
 
 
 def backend_runtime_stats(bname, state=DEFAULT_STATE):
@@ -478,6 +533,9 @@ __all__ = [
     "RUN_DIR",
     "RouterState",
     "STICKY_WAIT_SECONDS",
+    "TAGS_REFRESH_INTERVAL",
+    "TTFT_TIMEOUT",
+    "TUNNEL_STUCK_FAILS",
     "VRAM_POLL_FAIL_THRESHOLD",
     "VRAM_POLL_INTERVAL",
     "WATCHDOG_INTERVAL",
@@ -485,6 +543,7 @@ __all__ = [
     "acquire_backend",
     "backend_runtime_stats",
     "backend_speed_cost",
+    "candidate_speed_cost",
     "extract_prefix_hash",
     "inspect_request",
     "is_model_warm",

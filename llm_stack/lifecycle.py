@@ -85,12 +85,17 @@ def start_backend(name, binfo):
         except OSError as exc:
             print(f"[{name}] ERROR: failed to launch local Ollama ({OLLAMA_BIN}): {exc}")
             return False
-        with open(os.path.join(RUN_DIR, f"ollama-{name}.pid"), "w", encoding="utf-8") as pf:
+        pid_path = os.path.join(RUN_DIR, f"ollama-{name}.pid")
+        with open(pid_path, "w", encoding="utf-8") as pf:
             pf.write(str(proc.pid))
         if wait_http(f"{url}/api/version", max_tries=30, proc=proc):
             print(f"[{name}] OK -> {url}")
             return True
         if proc.poll() is not None:
+            try:
+                os.remove(pid_path)
+            except OSError:
+                pass
             print(f"[{name}] ERROR: local Ollama exited immediately (code {proc.returncode}; see {log_path})")
         else:
             print(f"[{name}] ERROR: local Ollama did not respond (see {log_path})")
@@ -101,33 +106,42 @@ def start_backend(name, binfo):
             print(f"[{name}] SSH tunnel already active at {url}")
             return True
         stop_pidfile(name, f"tunnel-{name}.pid")
+        try:
+            cmd, env, tool_lbl = build_ssh_tunnel_cmd(binfo)
+        except (ValueError, TypeError, KeyError) as exc:
+            print(f"[{name}] ERROR: {exc}")
+            return False
         ssh_host = binfo["ssh_host"]
         local_port = int(binfo["local_port"])
         remote_port = int(binfo.get("remote_port", 11434))
-        try:
-            cmd, env, tool_lbl = build_ssh_tunnel_cmd(binfo)
-        except ValueError as exc:
-            print(f"[{name}] ERROR: {exc}")
-            return False
 
         print(f"[{name}] Opening {tool_lbl} tunnel (127.0.0.1:{local_port} -> {ssh_host}:{remote_port})...")
         log_path = os.path.join(LOG_DIR, f"tunnel-{name}.log")
         rotate_log_if_needed(log_path)
-        with open(log_path, "ab") as lf:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=True,
-            )
-        with open(os.path.join(RUN_DIR, f"tunnel-{name}.pid"), "w", encoding="utf-8") as pf:
+        try:
+            with open(log_path, "ab") as lf:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            print(f"[{name}] ERROR: failed to launch {tool_lbl} tunnel: {exc}")
+            return False
+        pid_path = os.path.join(RUN_DIR, f"tunnel-{name}.pid")
+        with open(pid_path, "w", encoding="utf-8") as pf:
             pf.write(str(proc.pid))
         if wait_http(f"{url}/api/version", max_tries=12, interval=0.5, proc=proc):
             print(f"[{name}] OK -> {url} (via SSH {ssh_host})")
             return True
         if proc.poll() is not None:
+            try:
+                os.remove(pid_path)
+            except OSError:
+                pass
             print(f"[{name}] WARNING: SSH tunnel exited immediately (code {proc.returncode}; see {log_path})")
         else:
             print(f"[{name}] WARNING: tunnel opened but remote service did not respond at {url} (see {log_path})")
@@ -164,19 +178,29 @@ def start_router(cfg):
     print(f"[router] Starting unified router at {rurl}...")
     log_path = os.path.join(LOG_DIR, "router.log")
     rotate_log_if_needed(log_path)
-    with open(log_path, "ab") as lf:
-        proc = subprocess.Popen(
-            [sys.executable, os.path.join(STACK_DIR, "router.py")],
-            stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    with open(os.path.join(RUN_DIR, "router.pid"), "w", encoding="utf-8") as pf:
+    try:
+        with open(log_path, "ab") as lf:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(STACK_DIR, "router.py")],
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+    except OSError as exc:
+        print(f"[router] ERROR: failed to launch router: {exc}")
+        return False
+    pid_path = os.path.join(RUN_DIR, "router.pid")
+    with open(pid_path, "w", encoding="utf-8") as pf:
         pf.write(str(proc.pid))
     if wait_http(f"{rurl}/stats", max_tries=20, interval=0.3, proc=proc):
         print(f"[router] OK -> {rurl} (OpenAI: /v1 | Ollama: /api)")
         return True
+    if proc.poll() is not None:
+        try:
+            os.remove(pid_path)
+        except OSError:
+            pass
     print(f"[router] ERROR: router did not respond (see {log_path})")
     return False
 
@@ -214,12 +238,14 @@ def ensure_router_running(cfg=None, quiet=False):
 
 def cmd_start():
     from .doctor import cmd_status
+    from .upgrade import maybe_trigger_auto_upgrade
 
     cfg = _nodes_attr("load_config", load_config)()
     start_enabled_backends(cfg)
     start_router(cfg)
     print()
     cmd_status()
+    maybe_trigger_auto_upgrade(cfg)
 
 
 def cmd_stop():
@@ -255,6 +281,7 @@ def cmd_stop():
 
         stop_matching_procs("router", _is_router_proc, pass_pid=True)
 
+    stop_pidfile("upgrade", "upgrade.pid", expected_substr="cli.py")
     stop_fn = _nodes_attr("stop_backend", stop_backend)
     for name, binfo in cfg.get("backends", {}).items():
         stop_fn(name, binfo)

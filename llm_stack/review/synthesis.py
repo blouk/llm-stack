@@ -72,16 +72,6 @@ def _build_ground_truth_context(items, findings_blocks, max_chars=4500):
         base = os.path.basename(cand)
         return by_base[base] if (base_counts.get(base) == 1 and base in by_base) else None
 
-    sections, used = [], 0
-    outline_lines = []
-    for name, (numbered_text, lines) in by_name.items():
-        outline = _extract_file_outline(name, numbered_text, max_chars=700)
-        outline_lines.append(f"- {name} ({len(lines)} lines): {outline}" if outline else f"- {name} ({len(lines)} lines)")
-    if outline_lines:
-        outline_blk = "=== FILE OUTLINES ===\n" + "\n".join(outline_lines)
-        sections.append(outline_blk)
-        used += len(outline_blk) + 2
-
     cited_windows, invalid_notes, seen_invalid = {}, [], set()
     for m in FINDING_LINE_RE.finditer("\n".join(findings_blocks)):
         resolved = _resolve_name(m.group(1) or m.group(2) or "")
@@ -99,6 +89,23 @@ def _build_ground_truth_context(items, findings_blocks, max_chars=4500):
                 )
             continue
         cited_windows.setdefault(resolved, []).append((max(1, start_ln - 3), min(total_lines, max(start_ln, end_ln) + 3)))
+
+    sections, used = [], 0
+    outline_budget = max(400, max_chars // 2)
+    outline_names = list(cited_windows.keys()) + [n for n in by_name if n not in cited_windows]
+    outline_lines, outline_used = [], len("=== FILE OUTLINES ===\n")
+    for name in outline_names:
+        numbered_text, lines = by_name[name]
+        outline = _extract_file_outline(name, numbered_text, max_chars=700)
+        entry = f"- {name} ({len(lines)} lines): {outline}" if outline else f"- {name} ({len(lines)} lines)"
+        if outline_lines and outline_used + len(entry) + 1 > outline_budget:
+            break
+        outline_lines.append(entry)
+        outline_used += len(entry) + 1
+    if outline_lines:
+        outline_blk = "=== FILE OUTLINES ===\n" + "\n".join(outline_lines)
+        sections.append(outline_blk)
+        used += len(outline_blk) + 2
 
     if invalid_notes:
         inv_blk = "=== INVALID CITATIONS ===\n" + "\n".join(invalid_notes[:12])
@@ -292,7 +299,10 @@ def _synthesize_findings(cfg, synth_rev, findings_blocks, omitted_rule, ground_t
             "think": False,
         }
         body, _, _ = post_fn(f"{router_url(cfg)}/api/chat", payload, timeout=300.0)
-        return ((body.get("message") or {}).get("content") or "").strip()
+        content = ((body.get("message") or {}).get("content") or "").strip()
+        if not content:
+            raise RuntimeError("empty synthesis response from backend")
+        return content
 
     from ..chat import stream_chat
 
